@@ -2,13 +2,15 @@
 // retry policy: business code enqueues by name, the worker registers one handler per queue (jobs/*.ts),
 // and both sides are checked against JobData, so a payload cannot drift between producer and consumer.
 // A module declares its own queues (modules.ts ModuleQueue), typed by the queue in the same way.
+import type { RematchTask } from "../events/group.ts";
 import { PgBoss, type SendOptions, type WorkOptions } from "pg-boss";
 import { config } from "../config.ts";
 import { sql, type Db } from "../db.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
+import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { failureKind } from "../providers/receipts.ts";
-import { logError } from "../lib/log-error.ts";
-import { serverModules, type ModuleQueue } from "../modules.ts";
+import { errorSignature, logError } from "../lib/log-error.ts";
+import { notifyServerError, serverModules, type ModuleQueue } from "../modules.ts";
 import { runOwner } from "./runs.ts";
 
 let boss: PgBoss | null = null;
@@ -20,6 +22,7 @@ export interface JobData {
   "content.extract-body": { articleId: string };
   "events.group": { articleId: string; signalOnly?: boolean; regroup?: boolean };
   "events.group-signal": { articleId: string; signalOnly?: boolean; regroup?: boolean };
+  "events.rematch": RematchTask;
   "events.digest": { storyId: number };
   "sources.fetch": { sourceId: string; force?: boolean };
   "sources.fetch-x": { key: string; sourceIds: string[] };
@@ -36,6 +39,7 @@ export const QUEUES = {
   group: "events.group",
   groupSignal: "events.group-signal",
   digest: "events.digest",
+  rematch: "events.rematch",
   fetchSource: "sources.fetch",
   fetchXShard: "sources.fetch-x",
   mpCheck: "sources.mp",
@@ -78,17 +82,18 @@ export const MIN_QUEUE_DELETE_AFTER_SECONDS = 86_400;
  * while keeping the 24h failed-job dashboard intact. Receipt-recovery queues keep the 7-day default.
  */
 export const QUEUE_OPTIONS: Record<QueueName, QueueOptions> = {
-  [QUEUES.analyze]: { policy: "short", retryLimit: 4, retryDelay: 30, retryBackoff: true, expireInSeconds: 600 },
-  [QUEUES.extractBody]: { policy: "short", retryLimit: 2, retryDelay: 120, expireInSeconds: 300 },
-  [QUEUES.group]: { policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
-  [QUEUES.groupSignal]: { policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
-  [QUEUES.digest]: { policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 900 },
-  [QUEUES.fetchSource]: { policy: "short", retryLimit: 0, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
-  [QUEUES.fetchXShard]: { policy: "short", retryLimit: 0, expireInSeconds: 900, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
-  [QUEUES.mpCheck]: { policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 600 },
-  [QUEUES.notifySelected]: { policy: "short", retryLimit: 0, expireInSeconds: 300 },
-  [QUEUES.republishSource]: { policy: "short", retryLimit: 2, retryDelay: 60, expireInSeconds: 3600 },
-  [QUEUES.prepareMedia]: { policy: "short", retryLimit: 1, retryDelay: 120, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
+  [QUEUES.analyze]: { notify: true, policy: "short", retryLimit: 4, retryDelay: 30, retryBackoff: true, expireInSeconds: 600 },
+  [QUEUES.extractBody]: { notify: true, policy: "short", retryLimit: 2, retryDelay: 120, expireInSeconds: 300 },
+  [QUEUES.group]: { notify: true, policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
+  [QUEUES.groupSignal]: { notify: true, policy: "short", retryLimit: 4, retryDelay: 20, retryBackoff: true, expireInSeconds: 600 },
+  [QUEUES.rematch]: { notify: true, retryLimit: 2, retryDelay: 30, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
+  [QUEUES.digest]: { notify: true, policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 900 },
+  [QUEUES.fetchSource]: { notify: true, policy: "short", retryLimit: 0, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
+  [QUEUES.fetchXShard]: { notify: true, policy: "short", retryLimit: 0, expireInSeconds: 900, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
+  [QUEUES.mpCheck]: { notify: true, policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 600 },
+  [QUEUES.notifySelected]: { notify: true, policy: "short", retryLimit: 0, expireInSeconds: 300 },
+  [QUEUES.republishSource]: { notify: true, policy: "short", retryLimit: 2, retryDelay: 60, expireInSeconds: 3600 },
+  [QUEUES.prepareMedia]: { notify: true, policy: "short", retryLimit: 1, retryDelay: 120, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
 };
 
 const INTERNAL_SEND_IT_QUEUE = "__pgboss__send-it";
@@ -100,7 +105,7 @@ const ensured = new Set<string>();
 export async function getBoss({ supervise = false } = {}): Promise<PgBoss> {
   if (boss) return boss;
   starting ??= (async () => {
-    const b = new PgBoss({ connectionString: config.databaseUrl, max: 4, schema: "pgboss", application_name: "aihot-jobs", schedule: supervise, supervise });
+    const b = new PgBoss({ connectionString: config.databaseUrl, max: 4, schema: "pgboss", application_name: "aihot-jobs", schedule: supervise, useListenNotify: supervise, supervise });
     b.on("error", (err) => console.error("[pg-boss]", logError(err)));
     try {
       await b.start();
@@ -166,6 +171,7 @@ export async function stopBoss(): Promise<void> {
 
 function queueOptionsChanged(existing: Awaited<ReturnType<PgBoss["getQueue"]>>, options: QueueOptions): boolean {
   if (!existing) return false;
+  if (options.notify !== undefined && existing.notify !== options.notify) return true;
   if (options.expireInSeconds !== undefined && existing.expireInSeconds !== options.expireInSeconds) return true;
   if (options.retentionSeconds !== undefined && existing.retentionSeconds !== options.retentionSeconds) return true;
   if (options.deleteAfterSeconds !== undefined && existing.deleteAfterSeconds !== options.deleteAfterSeconds) return true;
@@ -196,12 +202,14 @@ function queueDb(tx: Db) {
 export async function enqueue<Q extends QueueName>(name: Q, data: JobData[Q], options: SendOptions = {}, tx?: Db): Promise<string | null> {
   await ensureQueue(name);
   const b = await getBoss();
+  // A source edit commits its rules with this job, even if there are no articles to republish.
+  if (name === QUEUES.republishSource && tx) await notifyPublicCache("all", tx);
   return b.send(name, data, tx ? { ...options, db: queueDb(tx) } : options);
 }
 
 /** Enqueues a job on a module's queue. With `tx`, the job commits atomically with the caller's business write. */
 export async function enqueueOn<T extends object>(queue: ModuleQueue<T>, data: T, options: SendOptions = {}, tx?: Db): Promise<string | null> {
-  await ensureQueue(queue.name, queue.options);
+  await ensureQueue(queue.name, { notify: true, ...queue.options });
   const b = await getBoss();
   return b.send(queue.name, data, tx ? { ...options, db: queueDb(tx) } : options);
 }
@@ -212,11 +220,14 @@ export async function enqueueOn<T extends object>(queue: ModuleQueue<T>, data: T
  * Reading the durable audit also recovers a crash between the release and this sweep.
  */
 export async function retryReleasedReceiptJobs(): Promise<number> {
+  const [release] = await sql`SELECT 1 FROM audit_log WHERE action = 'receipt.release'
+    AND created_at > now() - interval '8 days' LIMIT 1`;
+  if (!release) return 0;
   const b = await getBoss();
   return sql.begin(async (tx) => {
     const jobs = await tx<{ id: string; name: string }[]>`
       SELECT j.id, j.name FROM pgboss.job j
-      WHERE j.state = 'failed'
+      WHERE j.name = ANY(${[...RECEIPT_RECOVERY_QUEUES]}) AND j.state = 'failed'
         AND EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'receipt.release'
                     AND a.subject = 'receipt:' || (j.output->>'receiptId') AND a.created_at > j.started_on)
       ORDER BY j.completed_on LIMIT 200 FOR UPDATE OF j SKIP LOCKED`;
@@ -228,16 +239,41 @@ export async function retryReleasedReceiptJobs(): Promise<number> {
 /** The worker's handler for one queue (jobs/*.ts), called with each job's data. */
 export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: WorkOptions, handler: (data: JobData[Q]) => Promise<unknown>): Promise<void> {
   await ensureQueue(name);
-  await boss.work<JobData[Q]>(name, options, async ([job]) => (job ? handler(job.data) : undefined));
+  await boss.work<JobData[Q]>(name, options, async ([job]) => {
+    if (!job) return undefined;
+    const started = performance.now();
+    try {
+      return await handler(job.data);
+    } catch (error) {
+      if (failureKind(error) !== "budget") {
+        const logged = logError(error);
+        const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
+        console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "queue job failed", job: name, ms: Math.round(performance.now() - started), sig, err: logged }));
+        notifyServerError({ source: "worker", phase: "job", msg: "queue job failed", job: name, ms: Math.round(performance.now() - started), error });
+      }
+      throw error;
+    }
+  });
 }
 
 /** The worker's handlers for the site's modules' queues. */
 export async function workModuleQueues(boss: PgBoss): Promise<void> {
   for (const queue of serverModules().flatMap((m) => m.queues ?? [])) {
-    await ensureQueue(queue.name, queue.options);
+    await ensureQueue(queue.name, { notify: true, ...queue.options });
     await boss.work(queue.name, { ...queue.worker, perJobResults: true }, async (jobs) => {
-      const output = await queue.run(jobs.map(job => job.data) as never[]);
-      return jobs.map(job => ({ id: job.id, status: "completed" as const, output }));
+      const started = performance.now();
+      try {
+        const output = await queue.run(jobs.map(job => job.data) as never[]);
+        return jobs.map(job => ({ id: job.id, status: "completed" as const, output }));
+      } catch (error) {
+        if (failureKind(error) !== "budget") {
+          const logged = logError(error);
+          const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
+          console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "module queue failed", job: queue.name, ms: Math.round(performance.now() - started), sig, err: logged }));
+          notifyServerError({ source: "worker", phase: "job", msg: "module queue failed", job: queue.name, ms: Math.round(performance.now() - started), error });
+        }
+        throw error;
+      }
     });
   }
 }
@@ -245,6 +281,7 @@ export async function workModuleQueues(boss: PgBoss): Promise<void> {
 // Scheduled task bookkeeping: every run leaves a row, so operators see the latest result.
 
 export async function recordRun<T>(job: string, fn: () => Promise<T>): Promise<T> {
+  const started = performance.now();
   const [row] = await sql<{ id: number }[]>`INSERT INTO job_runs (job, detail) VALUES (${job}, ${sql.json({ owner: await runOwner() })}) RETURNING id`;
   try {
     const result = await fn();
@@ -255,6 +292,12 @@ export async function recordRun<T>(job: string, fn: () => Promise<T>): Promise<T
     // A paid-call budget is an expected pause, not a failure: record it as skipped so the runs page
     // keeps its alarms for real failures. Other errors stay failures.
     const skipped = failureKind(error) === "budget";
+    if (!skipped) {
+      const logged = logError(error);
+      const sig = errorSignature({ scope: "worker", type: logged.type, message: logged.message, top: logged.top });
+      console.error(JSON.stringify({ level: "error", svc: "worker", release: process.env.AIHOT_RELEASE ?? "dev", msg: "scheduled job failed", job, ms: Math.round(performance.now() - started), sig, err: logged }));
+      notifyServerError({ source: "worker", phase: "job", msg: "scheduled job failed", job, ms: Math.round(performance.now() - started), error });
+    }
     await sql`UPDATE job_runs SET status = ${skipped ? "skipped" : "failed"}, finished_at = now(), error = ${String(error).slice(0, 4000)} WHERE id = ${row!.id} AND status = 'running'`;
     throw error;
   }
