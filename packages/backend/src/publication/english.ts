@@ -8,7 +8,7 @@ import { localizePath } from "@aihot/contracts/reader-pages";
 // Each answer's overlay runs twice: once to gather the texts it shows, once to put their English in. The worker
 // gathers through the same overlays, so what it translates is what the pages show.
 import type {
-  ChangelogResponse, FeedItemSummary, GroupReportsResponse, HotEntryView, HotParticipant, HotResponse, HotStripEntry, ItemAvailability,
+  ChangelogResponse, FeedItemSummary, GroupReport, GroupReportsResponse, HotEntryView, HotParticipant, HotResponse, HotStripEntry, ItemAvailability,
   PoolResponse, SearchSuggestions, SiteItemDetail, SiteStats, SourceRef, StoryDetail, StoryFollowupsResponse, StoryReportView, TimelineResponse,
   TopicGroup, TopicLink, TopicPage, TopicSummary, TopicsResponse,
 } from "@aihot/contracts/site";
@@ -225,8 +225,15 @@ const hotStrip = (h: HotStripEntry, c: Copy): HotStripEntry => ({
   ...h, title: c.one("headline", h.title), participants: h.participants.map((p) => participant(p, c)),
 });
 
+const groupReport = (x: GroupReport, c: Copy): GroupReport => ({ ...x, title: c.one("headline", x.title, x.id), source: source(x.source, c) });
+
 export const timeline: Overlay<TimelineResponse> = (r, c) => ({
-  ...r, cards: r.cards.map((card) => ({ ...card, item: feedItem(card.item, c) })), hot: r.hot && r.hot.map((h) => hotStrip(h, c)),
+  ...r,
+  cards: r.cards.map((card) => ({
+    ...card, item: feedItem(card.item, c),
+    ...(card.developments ? { developments: card.developments.map((d) => groupReport(d, c)) } : {}),
+  })),
+  hot: r.hot && r.hot.map((h) => hotStrip(h, c)),
 });
 
 export const pool: Overlay<PoolResponse> = (r, c) => ({ ...r, items: r.items.map((it) => feedItem(it, c)) });
@@ -245,6 +252,7 @@ export const itemDetail: Overlay<SiteItemDetail> = async (d, c) => {
     story: d.story && { ...d.story, title: c.one("headline", d.story.title) },
     relatedStories: d.relatedStories.map((s) => ({ ...s, title: c.one("headline", s.title) })),
     ...(d.sameEvent ? { sameEvent: { ...d.sameEvent, title: c.one("headline", d.sameEvent.title, d.sameEvent.id) } } : {}),
+    ...(d.developments ? { developments: d.developments.map((x) => groupReport(x, c)) } : {}),
     topics: d.topics.map(topicLink),
     x: d.x && { ...d.x, quoted: d.x.quoted && { ...d.x.quoted, translationHtml: null } },
     body: chinese ? null : d.body && { ...d.body, zh: null, zhKind: null },
@@ -256,9 +264,7 @@ export const itemDetail: Overlay<SiteItemDetail> = async (d, c) => {
   };
 };
 
-export const groupReports: Overlay<GroupReportsResponse> = (r, c) => ({
-  ...r, reports: r.reports.map((x) => ({ ...x, title: c.one("headline", x.title, x.id), source: source(x.source, c) })),
-});
+export const groupReports: Overlay<GroupReportsResponse> = (r, c) => ({ ...r, reports: r.reports.map((x) => groupReport(x, c)) });
 
 export const followups: Overlay<StoryFollowupsResponse> = (r, c) => ({
   ...r,
@@ -426,6 +432,7 @@ export const topicPage: Overlay<TopicPage> = (r, c) => ({
   ...r,
   topic: { ...topicSummary(r.topic, c), groupName: TOPIC_GROUP_EN[r.topic.group]?.name ?? r.topic.groupName },
   items: r.items.map((it) => feedItem(it, c)),
+  ...(r.rows ? { rows: r.rows.map((row) => (row.developments ? { ...row, developments: row.developments.map((d) => groupReport(d, c)) } : row)) } : {}),
 });
 
 export const suggestions: Overlay<SearchSuggestions> = (r, c) => ({

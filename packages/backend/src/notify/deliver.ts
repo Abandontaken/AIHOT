@@ -16,6 +16,8 @@ export interface DeliveryRequest {
   subjectKind: string;
   subjectId: string;
   dedupeKey: string;
+  /** Other identities that stand for this one (an event's merged events that day): a target holding a delivery under one of them is not sent this one. */
+  heldBy?: string[];
   /** When the underlying content appeared; older than a target's enabled_at means skip. */
   contentAt: Date;
   card: unknown;
@@ -25,7 +27,8 @@ export interface DeliveryRequest {
   targetKey?: string;
   /**
    * Other subjects that stand for the same news (the other reports of the fact): a target that was
-   * already sent one of them, or may have been, is not sent this one.
+   * already sent one of them, may have been, or holds one that failed and may still be sent by hand,
+   * is not sent this one.
    */
   siblings?: string[];
 }
@@ -69,8 +72,11 @@ async function sendDelivery(id: number, kind: string, url: string, message: unkn
 
 export async function deliverContent(req: DeliveryRequest): Promise<Array<{ target: string; status: string }>> {
   // A selected article may acquire a different fact after correction. Its own previous delivery
-  // still counts, even when the dedupe key changes. Other kinds of push keep their own keys.
-  const sentSubjects = req.subjectKind === "selected" ? [req.subjectId, ...(req.siblings ?? [])] : (req.siblings ?? []);
+  // still counts, even when the dedupe key changes, whatever became of it: a drop is final too.
+  // A sibling's counts while it was sent, may have been, or failed and may still be sent by hand.
+  // Other kinds of push keep their own keys.
+  const own = req.subjectKind === "selected" ? [req.subjectId] : [];
+  const siblings = req.siblings ?? [];
   const targets = await sql<{ key: string; kind: string }[]>`SELECT key, kind FROM notify_targets WHERE purpose = 'content' AND enabled
     AND (${req.targetKey ?? null}::text IS NULL OR key = ${req.targetKey ?? null}) ORDER BY key`;
   const results: Array<{ target: string; status: string }> = [];
@@ -88,10 +94,15 @@ export async function deliverContent(req: DeliveryRequest): Promise<Array<{ targ
       const [t] = await tx<Target[]>`SELECT key, kind, enabled_at, config_ref FROM notify_targets
         WHERE key = ${target.key} AND purpose = 'content' AND enabled FOR UPDATE`;
       if (!t || (t.enabled_at && req.contentAt < t.enabled_at)) return null;
-      if (sentSubjects.length) {
+      if (own.length || siblings.length) {
         const [told] = await tx`SELECT 1 FROM deliveries WHERE target_key = ${t.key} AND subject_kind = ${req.subjectKind}
-          AND subject_id = ANY(${sentSubjects}::text[]) AND status IN ('pending', 'sent', 'unknown', 'sending') LIMIT 1`;
+          AND (subject_id = ANY(${own}::text[])
+            OR (subject_id = ANY(${siblings}::text[]) AND status IN ('pending', 'sent', 'unknown', 'sending', 'failed'))) LIMIT 1`;
         if (told) return null;
+      }
+      if (req.heldBy?.length) {
+        const [held] = await tx`SELECT 1 FROM deliveries WHERE target_key = ${t.key} AND dedupe_key = ANY(${req.heldBy}::text[]) LIMIT 1`;
+        if (held) return null;
       }
       const [row] = await tx<{ id: number }[]>`
         INSERT INTO deliveries (target_key, subject_kind, subject_id, dedupe_key, status, payload)
