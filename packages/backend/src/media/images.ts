@@ -6,15 +6,32 @@ import { promisify } from "node:util";
 import { brotliCompress, constants as zlibConstants } from "node:zlib";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import sharp, { type Sharp } from "sharp";
+import sharp, { type Metadata, type Sharp } from "sharp";
 import { config } from "../config.ts";
 import { guardedFetch, HttpStatusError, type GuardedResponse } from "../lib/http-fetch.ts";
 import { AVIF_MODE_SUFFIX } from "@aihot/contracts/site";
-import { IMAGE_WIDTHS } from "./renditions.ts";
+import { IMAGE_WIDTHS, AVIF_MODES } from "./renditions.ts";
 import { GIF_VIDEO_MODE, isGifUrl, X_VIDEO_MODE } from "./imgproxy.ts";
 import { isXVideoUrl } from "../lib/video-url.ts";
 import { luma, ssim } from "./similarity.ts";
 import { recordUpstream, upstreamAllowed } from "./upstream.ts";
+
+// Bound libvips native thread pool and operation cache so media transcoding stays within predictable CPU and memory.
+sharp.concurrency(2);
+sharp.cache({ memory: 32, files: 10, items: 50 });
+
+/** Maximum decoded pixel count for a single still image (e.g. 8000×8000 or 4000×16000 infographic). */
+export const IMAGE_MAX_PIXELS = 64_000_000;
+
+function isGifHeader(buf: Buffer): boolean {
+  if (buf.length < 13) return false;
+  const sig = buf.subarray(0, 6).toString("ascii");
+  return sig === "GIF89a" || sig === "GIF87a";
+}
+
+function isCompleteGifBytes(buf: Buffer): boolean {
+  return isGifHeader(buf) && buf[buf.length - 1] === 0x3b;
+}
 
 const CACHE_DIR = path.join(config.dataDir, "imgcache");
 const ORIGINAL_TTL_MS = 60_000;
@@ -75,6 +92,55 @@ export function setHotImageCacheLimit(maxBytes: number): void {
     hotImages.delete(key);
     hotImageBytes -= entry.body.length;
   }
+}
+
+const EVICTABLE_MODES = [
+  ...Object.keys(IMAGE_WIDTHS),
+  ...AVIF_MODES.map((m) => `${m}${AVIF_MODE_SUFFIX}`),
+  GIF_VIDEO_MODE,
+  X_VIDEO_MODE,
+];
+
+/** Drops in-memory cached images and originals (e.g. when another process revokes media). */
+export function clearHotMediaCaches(): void {
+  hotImages.clear();
+  hotImageBytes = 0;
+  recentOriginals.clear();
+  originalBytes = 0;
+}
+
+/** Evicts every cached rendition on disk and in memory for revoked upstream media URLs. */
+export async function evictCachedMedia(urls: Iterable<string>): Promise<void> {
+  const unique = [...new Set(urls)];
+  if (unique.length === 0) return;
+  const urlSet = new Set(unique);
+  for (const [key, orig] of recentOriginals) {
+    const sep = key.indexOf("|");
+    if (sep >= 0 && urlSet.has(key.slice(sep + 1))) {
+      originalBytes -= orig.value.body.length;
+      recentOriginals.delete(key);
+    }
+  }
+  for (const key of failures.keys()) {
+    const sep = key.indexOf("|");
+    if (sep >= 0 && urlSet.has(key.slice(sep + 1))) failures.delete(key);
+  }
+  const deletions: Promise<void>[] = [];
+  for (const url of unique) {
+    for (const mode of EVICTABLE_MODES) {
+      const key = `${mode}|${url}`;
+      const hot = hotImages.get(key);
+      if (hot) {
+        hotImageBytes -= hot.body.length;
+        hotImages.delete(key);
+      }
+      const file = cacheFile(url, mode);
+      for (const suffix of ["", ".type", ".etag", ".prepared"]) {
+        deletions.push(rm(`${file}${suffix}`, { force: true }).catch(() => {}));
+      }
+    }
+  }
+  await Promise.all(deletions);
 }
 
 function rememberHotImage(key: string, entry: HotImageEntry): void {
@@ -263,7 +329,11 @@ async function cachedImage(file: string, body: Buffer, type: string, mode: strin
   // the actual WebP bytes identify a completed conversion, including one done by another process.
   const webp = body.toString("ascii", 0, 4) === "RIFF" && body.toString("ascii", 8, 12) === "WEBP";
   if (webp) type = "image/webp";
-  else if (type === "image/webp") type = (await sharp(body, { animated: true, limitInputPixels: false }).metadata()).mediaType ?? type;
+  else if (type === "image/webp") {
+    type = isGifHeader(body)
+      ? "image/gif"
+      : await sharp(body, { limitInputPixels: IMAGE_MAX_PIXELS }).metadata().then((m) => m.mediaType ?? type, () => type);
+  }
   if (type === "image/svg+xml" && body.length > SVG_PASSTHROUGH_MAX_BYTES) {
     if (await readFile(`${file}.prepared`).then(() => true, () => false)) return { body, type };
     const image = await resizeImage(body, type, mode);
@@ -274,8 +344,8 @@ async function cachedImage(file: string, body: Buffer, type: string, mode: strin
   if (type !== "image/gif") return { body, type };
   const prepared = await readFile(`${file}.prepared`).then(() => true, () => false);
   if (prepared) return { body, type };
-  const meta = await sharp(body, { animated: true, limitInputPixels: false }).metadata();
-  const pixels = (meta.width ?? 0) * (meta.pageHeight ?? 0) * (meta.pages ?? 1);
+  const meta = await sharp(body, { animated: true, limitInputPixels: ANIMATION_MAX_PIXELS }).metadata().catch(() => null);
+  const pixels = meta ? (meta.width ?? 0) * (meta.pageHeight ?? 0) * (meta.pages ?? 1) : 0;
   // Unsupported large animations are kept as-is; shortening their cache would only add traffic.
   return { body, type, ...(pixels > 0 && pixels <= ANIMATION_MAX_PIXELS ? { pendingAnimation: true } : {}) };
 }
@@ -313,6 +383,14 @@ async function produce(url: string, mode: string): Promise<PreparedImage> {
       stat(file),
     ]);
     const img = await cachedImage(file, body, meta, mode);
+    if (mode === "reading" && isGifUrl(url)) {
+      const videoFile = cacheFile(url, GIF_VIDEO_MODE);
+      const [ready, skipped] = await Promise.all([
+        stat(videoFile, { throwIfNoEntry: false }),
+        stat(`${videoFile}.prepared`, { throwIfNoEntry: false }),
+      ]);
+      if (!ready && !skipped) return attachEtag(file, key, { ...img, pendingVideo: true }, sidecar, info.mtimeMs);
+    }
     return attachEtag(file, key, img, sidecar, info.mtimeMs);
   } catch {
     // not cached
@@ -350,12 +428,28 @@ export async function cachedGifVideo(url: string): Promise<Buffer | null> {
 
 export async function prepareGifVideo(url: string): Promise<void> {
   const file = cacheFile(url, GIF_VIDEO_MODE);
-  if (await stat(file, { throwIfNoEntry: false })) return;
-  const cached = await readingSource(url);
-  // A previously prepared full image can already be animated WebP. FFmpeg needs the GIF for timing.
-  const gif = cached.subarray(0, 3).toString() === "GIF" ? cached : (await original(url, ORIGINAL_MAX_BYTES)).body;
-  const meta = await sharp(gif).metadata();
-  if (meta.format !== "gif") throw new Error("animation source is not GIF");
+  if (await stat(file, { throwIfNoEntry: false }) || await stat(`${file}.prepared`, { throwIfNoEntry: false })) return;
+  const markUnavailable = async () => {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(`${file}.prepared`, "unavailable");
+  };
+  let gif: Buffer;
+  try {
+    const cached = await readingSource(url);
+    // A previously prepared full image can already be animated WebP. FFmpeg needs the GIF for timing.
+    gif = cached.subarray(0, 3).toString() === "GIF" ? cached : (await original(url, ORIGINAL_MAX_BYTES)).body;
+  } catch (error) {
+    if (error instanceof HttpStatusError && [401, 403, 404, 410].includes(error.status)) {
+      await markUnavailable();
+      return;
+    }
+    throw error;
+  }
+  const meta = await sharp(gif, { limitInputPixels: IMAGE_MAX_PIXELS }).metadata().catch(() => null);
+  if (meta?.format !== "gif") {
+    await markUnavailable();
+    return;
+  }
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = file + "." + randomUUID();
   try {
@@ -386,9 +480,9 @@ export async function convertAnimated(url: string, mode: string): Promise<number
   const [body, type] = await Promise.all([readFile(file).catch(() => null), readFile(`${file}.type`, "utf8").catch(() => null)]);
   if (!body || type !== "image/gif") return 0;
   if (await readFile(`${file}.prepared`).then(() => true, () => false)) return 0;
-  const meta = await sharp(body, { animated: true, limitInputPixels: false }).metadata();
-  const frames = meta.pages ?? 1;
-  if (!meta.width || !meta.pageHeight || meta.width * meta.pageHeight * frames > ANIMATION_MAX_PIXELS) return 0;
+  const meta = await sharp(body, { animated: true, limitInputPixels: ANIMATION_MAX_PIXELS }).metadata().catch(() => null);
+  const frames = meta?.pages ?? 1;
+  if (!meta?.width || !meta.pageHeight || meta.width * meta.pageHeight * frames > ANIMATION_MAX_PIXELS) return 0;
   const width = IMAGE_WIDTHS[mode as keyof typeof IMAGE_WIDTHS] ?? 1600;
   const webp = await sharp(body, { animated: true, limitInputPixels: ANIMATION_MAX_PIXELS })
     .resize({ width, withoutEnlargement: true })
@@ -508,7 +602,23 @@ async function stillRendition(body: Buffer, upstreamType: string, mode: string, 
   const width = IMAGE_WIDTHS[mode as keyof typeof IMAGE_WIDTHS] ?? 1600;
   const raw = ico && !Buffer.isBuffer(ico) ? { raw: { width: ico.width, height: ico.height, channels: 4 as const } } : {};
   const input = ico && !Buffer.isBuffer(ico) ? ico.raw : ico ?? body;
-  const meta = await sharp(input, { ...raw, failOn: "none" }).metadata();
+  let meta: Metadata;
+  try {
+    meta = await sharp(input, { ...raw, failOn: "none", limitInputPixels: IMAGE_MAX_PIXELS }).metadata();
+  } catch (error) {
+    // Only an oversized complete GIF (pixel count over IMAGE_MAX_PIXELS) passes through untouched on
+    // non-reading modes; truncated or corrupt headers still fail and are never cached.
+    if (
+      mode !== "reading"
+      && type === "image/gif"
+      && isCompleteGifBytes(body)
+      && error instanceof Error
+      && /pixel limit/i.test(error.message)
+    ) {
+      return { kept: { body, type } };
+    }
+    throw error;
+  }
   if (binary && !ico) {
     if (!meta.mediaType?.startsWith("image/")) throw new Error("upstream is not an image");
     type = meta.mediaType;
@@ -520,7 +630,7 @@ async function stillRendition(body: Buffer, upstreamType: string, mode: string, 
   // SVGs (often screenshots embedded as base64) and avatars at their actual display rendition.
   if (vectors && type === "image/svg+xml" && !avatar && (body.length <= SVG_PASSTHROUGH_MAX_BYTES || (meta.width !== undefined && meta.width < width))) return { kept: { body, type } };
   const density = type === "image/svg+xml" && meta.width ? Math.max(72, Math.min(300, Math.ceil(width / meta.width * 72))) : 72;
-  let image = sharp(input, { ...raw, failOn: "none", density }).rotate();
+  let image = sharp(input, { ...raw, failOn: "none", density, limitInputPixels: IMAGE_MAX_PIXELS }).rotate();
   image = avatar ? image.resize(width, width, { fit: "cover" }) : image.resize({ width, withoutEnlargement: true });
   return { image, type, ico: Boolean(ico), avatar };
 }

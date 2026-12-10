@@ -2,6 +2,7 @@
 // process never touches the database; SSR reads the api over loopback with keep-alive, one or two
 // requests per page.
 import { createContext, data, redirect, type HeadersArgs } from "react-router";
+import { isbot } from "isbot";
 import { logError } from "./errors.server.ts";
 
 /** Where the api listens (API_BASE_URL, set by the deployment); development uses the default. */
@@ -82,7 +83,7 @@ export async function apiGet<T>(path: string, init?: { signal?: AbortSignal; hea
     });
     if (!res.ok) {
       const body = (await res.json().catch(() => null)) as { mergedInto?: string } | null;
-      throw new ApiError(res.status, res.status === 308 ? (body?.mergedInto ?? null) : null, res.headers.get("X-Request-Id"));
+      throw new ApiError(res.status, res.status === 307 || res.status === 308 ? (body?.mergedInto ?? null) : null, res.headers.get("X-Request-Id"));
     }
     res.headers.forEach((value, name) => init?.responseHeaders?.set(name, value));
     return (await res.json()) as T;
@@ -97,17 +98,35 @@ export async function apiGet<T>(path: string, init?: { signal?: AbortSignal; hea
 }
 
 /**
- * Maps API failures to route responses: real 404s, the permanent redirect of a merged page (`merged`
- * gives the page of the id it was merged into), the search-busy page, otherwise 503.
+ * Forwarded only on loopback SSR requests for non-bot English page visits so the API can trigger
+ * bounded on-demand translation for cold items/stories without allowing crawlers or prefresh to do so.
  */
-export async function loadOr404<T>(path: string, opts: { busyRedirect?: string; merged?: (id: string) => string; responseHeaders?: Headers; signal?: AbortSignal } = {}): Promise<T> {
+export function englishDemandHeaders(request: Request, locale: string): Record<string, string> | undefined {
+  if (locale !== "en") return undefined;
+  if (request.headers.get("x-aihot-internal-prefresh")) return undefined;
+  const ua = request.headers.get("user-agent")?.trim();
+  if (!ua || isbot(ua)) return undefined;
+  const ip = request.headers.get("x-real-ip")?.trim();
+  return {
+    "x-aihot-client-ua": ua.slice(0, 200),
+    ...(ip ? { "x-aihot-client-ip": ip.slice(0, 64) } : {}),
+  };
+}
+
+/**
+ * Maps API failures to route responses: real 404s, the redirect of a page whose content is elsewhere
+ * (`merged` gives the page of the id the api names: for good when the api says so with 308, a merged story;
+ * for now with 307, a topic page past its end), the search-busy page, otherwise 503.
+ */
+export async function loadOr404<T>(path: string, opts: { busyRedirect?: string; merged?: (id: string) => string; responseHeaders?: Headers; signal?: AbortSignal; headers?: Record<string, string> } = {}): Promise<T> {
   try {
-    return await apiGet<T>(path, { responseHeaders: opts.responseHeaders, signal: opts.signal });
+    return await apiGet<T>(path, { responseHeaders: opts.responseHeaders, signal: opts.signal, headers: opts.headers });
   } catch (error) {
     if (opts.signal?.aborted) throw error;
     if (error instanceof ApiError) {
       if (error.status === 404) throw data({ message: "not_found" }, { status: 404 });
-      if (error.mergedInto && opts.merged) throw redirect(opts.merged(error.mergedInto), 308);
+      if (error.status === 410) throw data({ message: "gone" }, { status: 410 });
+      if (error.mergedInto && opts.merged) throw redirect(opts.merged(error.mergedInto), error.status === 307 ? 307 : 308);
       if (error.status === 503 && opts.busyRedirect) throw redirect(opts.busyRedirect);
       if (error.status === 400) throw data({ message: "bad_request" }, { status: 400 });
     }

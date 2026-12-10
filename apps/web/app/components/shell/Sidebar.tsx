@@ -36,6 +36,7 @@ function SideLink({ item, dot, active }: { item: NavItem; dot: boolean; active: 
   return (
     <IntentLink
       to={item.to}
+      rel={item.nofollow ? "nofollow" : undefined}
       aria-current={active ? "page" : undefined}
       className={`flex h-10 items-center gap-2.5 rounded-control px-2.5 text-ui-body-sm transition-colors touch:h-11 ${
         active ? "bg-accent/10 font-semibold text-ink dark:bg-accent-soft" : "font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink"

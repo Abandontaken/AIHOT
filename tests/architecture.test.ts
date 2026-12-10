@@ -144,6 +144,7 @@ const OWNERS: Record<string, string> = {
   selectbench_runs: "admin/selectbench.ts", selectbench_results: "admin/selectbench.ts",
   audit_log: "audit.ts",
   feedback_submission_state: "operations/feedback.ts",
+  media_revocations: "media/revocations.ts", media_displays: "media/revocations.ts",
 };
 
 // Engine settings keys that belong to one owner; callers read and write them through that owner's functions.
@@ -165,6 +166,22 @@ test("the tables that carry a rule are written only by the code that owns it", (
     }
   }
   assert.deepEqual(found, []);
+});
+
+// media_displays (what public pages show) must follow every write of an article's media: a missed write lets a
+// withdrawal skip the new image, or another article's withdrawal revoke an image still shown.
+const MEDIA_WRITE = /\bUPDATE\s+articles\b[^`]*?\bSET\b[^`]*?\b(?:body_html|cover|media|x_post|x_article)\s*=|\b(?:INSERT\s+INTO|UPDATE)\s+translations\b[^`]*?\bbody_html\b/i;
+const MEDIA_RECORDED = /\b(?:refreshShownMedia|updatePresentation|reviseMaterial|publishArticleTx|publishArticle)\(/;
+const MEDIA_WRITES_SHOWING_NOTHING: Record<string, string> = {
+  "packages/backend/src/sources/x-renames.ts": "sets the post author's ID, never its media",
+};
+test("writes of an article's media re-record what its public pages show", () => {
+  const found: string[] = [];
+  for (const { file, text } of [...sources("packages/backend/src"), ...modules()]) {
+    const clean = stripComments(text);
+    if (MEDIA_WRITE.test(clean) && !MEDIA_RECORDED.test(clean) && !MEDIA_WRITES_SHOWING_NOTHING[file]) found.push(file);
+  }
+  assert.deepEqual(found, [], "call refreshShownMedia (publication/publish.ts) after writing an article's media");
 });
 
 test("encapsulated settings keys are queried only by their owners", () => {
@@ -658,6 +675,7 @@ test("paid providers route through receipts and restrict unknown-outcome re-bill
 test("paid provider calls never run inside sql.begin transactions", () => {
   const paidCallNames = new Set([
     "chatJson", "chatText", "embed", "embedTexts", "embedBatch",
+    "ensureEmbeddings", "ensureInt8Embeddings", "embedTextsEphemeral",
     "fetchViaJina", "paidRequest", "fetchXPosts", "fetchXUser", "fetchXThread", "socialDataRequest",
   ]);
   const found: string[] = [];
@@ -748,4 +766,12 @@ test("shared UI primitives in components/ui do not depend on features, routes, o
     return !!target && (target.startsWith("apps/web/app/features/") || target.startsWith("apps/web/app/routes/") || target.startsWith("modules/"));
   });
   assert.deepEqual(found, [], "keep components/ui pure; move feature-specific views to features/ or the owning module's web/ folder");
+});
+
+test("shared clustering engine under events/ stays industry-agnostic without hardcoded AI brand regexes", () => {
+  const brandLiteral = /\b(?:openai|anthropic|deepseek|gemini|claude|qwen|minimax|zhipu|bytedance|longcat|mimo)\b/i;
+  const hardcoded = sources(`${BACKEND}/events`)
+    .filter(({ text }) => brandLiteral.test(stripComments(text)))
+    .map(({ file }) => file);
+  assert.deepEqual(hardcoded, [], "packages/backend/src/events/ must receive industry vocabularies via @aihot/industry/taxonomy GROUPING_PACK, never hardcode AI brand patterns");
 });

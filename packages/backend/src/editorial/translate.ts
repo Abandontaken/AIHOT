@@ -23,7 +23,7 @@ import { modelFor } from "./models.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { promptText, promptVersion } from "./prompts.ts";
 import { editorialPolicy, emit } from "../modules.ts";
-import { republishTx } from "../publication/publish.ts";
+import { refreshShownMedia, republishTx } from "../publication/publish.ts";
 
 export const TRANSLATE_PROMPT_VERSION = promptVersion("translate-body", "translate-body-retry", "translate-post");
 const BATCH_CHARS = 3500;
@@ -244,7 +244,7 @@ export async function translateArticle(articleId: string, expectedRevision?: num
     const [t] = translated.translations;
     if (!t) return unusable(translated.receiptIds, "translation did not line up");
     if (reviewer) {
-      const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText: text, translatedText: t });
+      const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText: text, translatedText: t, sourceReviewed: true });
       const allReceipts = [...translated.receiptIds, ...(verdict.receiptIds ?? [])];
       if (!verdict.allow) {
         const suppressed = await suppressFromTranslation(articleId, row.revision, allReceipts, verdict.reason ?? "original suppressed");
@@ -321,7 +321,7 @@ export async function translateArticle(articleId: string, expectedRevision?: num
   const translatedText = cheerio.load(html, null, false).root().text().trim();
   if (reviewer) {
     const reviewTranslatedText = mergeDistinctText(htmlBlockText(html), translatedText);
-    const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText, translatedText: reviewTranslatedText });
+    const verdict = await reviewer({ subject: `article:${articleId}@${row.revision}`, title: row.title, sourceText, translatedText: reviewTranslatedText, sourceReviewed: true });
     receiptIds.push(...(verdict.receiptIds ?? []));
     if (!verdict.allow) {
       const suppressed = await suppressFromTranslation(articleId, row.revision, receiptIds, verdict.reason ?? "original suppressed");
@@ -354,7 +354,10 @@ async function store(articleId: string, revision: number, title: string, html: s
         AND (translations.revision, translations.title, translations.body_html, translations.body_text, translations.complete, translations.origin)
           IS DISTINCT FROM (EXCLUDED.revision, EXCLUDED.title, EXCLUDED.body_html, EXCLUDED.body_text, EXCLUDED.complete, EXCLUDED.origin)
       RETURNING article_id`;
-    if (changed.length) await emit("articleChanged", { id: articleId, kind: "body", reason: "body translation" }, tx);
+    if (changed.length) {
+      await refreshShownMedia(tx, articleId);
+      await emit("articleChanged", { id: articleId, kind: "body", reason: "body translation" }, tx);
+    }
     for (const receiptId of new Set(receiptIds)) await completeReceipt(tx, receiptId);
   });
 }

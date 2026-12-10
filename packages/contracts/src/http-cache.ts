@@ -130,11 +130,16 @@ export function rewriteCacheControl(lifetime: ParsedCacheLifetime, nowMs: number
   return out;
 }
 
-const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
+const LIST_AND_STORY_PATH = /^\/(?:en(?:\.data)?$|_\.data$|(?:en\/)?(?:$|all(?:\/|\.data|$)|hot(?:\/|\.data|$)|stories(?:\/|\.data|$)|story\/|topics(?:\/|\.data|$)|feed|sitemap))/;
 const LIST_AND_STORY_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:items|timeline|pool|hot(?:-topics)?|stories|groups|topics|selected|search[-/]suggestions|stats|agent\/(?:latest|search|hot|stories))(?:\/|$)/;
 const REPORT_PATH = /^\/(?:en\/)?(?:daily|weekly|monthly|feed\/(?:daily|weekly|monthly)|sitemap)(?:\/|\.data|\.xml|$)/;
 const REPORT_API = /^\/api\/(?:v1|site)\/(?:en\/)?(?:dailies|weeklies|monthlies|reports|agent\/(?:daily|weekly|monthly))(?:\/|$)/;
-const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|feed\/full|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const STORIES_ONLY = /^\/(?:en\/)?(?:stories(?:\/|\.data|$)|story\/|sitemap)|^\/api\/(?:v1|site)\/(?:en\/)?(?:agent\/)?stories(?:\/|$)/;
+const TOPIC_PATH = /^\/(?:en\/)?topics(?:\/|\.data|$)|^\/api\/site\/(?:en\/)?topics(?:\/|$)/;
+
+/** The model leaderboard's own hide/unhide scopes for a withdrawn article or source: leaderboard exits only. */
+export const LEADERBOARD_NEWS_SCOPE = /^lb-(?:un)?hide-(?:article|source):/;
 
 /**
  * Decides whether a cached response at `pathname` (without query string) must be evicted for `scope`.
@@ -142,9 +147,13 @@ const STORY_OR_FULL_FEED = /^\/(?:en\/)?(?:story\/|feed\/full|sitemap)|^\/api\/(
  */
 export function shouldEvictPath(pathname: string, scope: string): boolean {
   if (!scope || scope === "all") return true;
+  if (scope === "media-revocations") return false;
   const path = canonicalCachePath(pathname);
   if (scope === "lists") {
     return LIST_AND_STORY_PATH.test(path) || LIST_AND_STORY_API.test(path);
+  }
+  if (scope === "stories") {
+    return STORIES_ONLY.test(path);
   }
   if (scope.startsWith("article:")) {
     const id = scope.slice("article:".length);
@@ -174,14 +183,14 @@ export function shouldEvictPath(pathname: string, scope: string): boolean {
   if (scope === "free-tokens") {
     return path.includes("free-tokens") || path.startsWith("/sitemap");
   }
-  if (scope === "leaderboard") {
-    return path.includes("leaderboard") || path.startsWith("/sitemap");
+  if (scope === "leaderboard" || LEADERBOARD_NEWS_SCOPE.test(scope)) {
+    return path.includes("leaderboard") || path.startsWith("/sitemap") || TOPIC_PATH.test(path);
   }
   return true;
 }
 
-const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:aihot-skill|sitemaps|contact)\/.*)$/;
-const SITE_QUERYLESS = /^\/(?:meta|contact|stats|changelog|topics|hot|search\/suggestions|items\/(?!availability$)[^/]+(?:\/original)?|stories\/[^/]+(?:\/followups)?|reports\/.+)$/;
+const QUERYLESS_FILES = /^\/(?:robots\.txt|manifest\.webmanifest|openapi-v1\.json|openapi\.yaml|(?:en\/)?llms\.txt|sitemap\.xml|favicon\.ico|icon\.png|apple-icon\.png|aihot-logo\.svg|(?:en\/)?free-tokens\.md|\.well-known\/(?:security\.txt|ai-plugin\.json|skills\/index\.json)|(?:en\/)?feed\.xml|(?:en\/)?feed\/.*|(?:en\/)?leaderboard(?:\/.*)?\.md|(?:aihot-skill|sitemaps|contact)\/.*)$/;
+const SITE_QUERYLESS = /^\/(?:meta|contact|stats|changelog|topics|hot|free-tokens(?:\/ended)?|search\/suggestions|leaderboard(?:\/.+)?|items\/(?!availability$)[^/]+(?:\/original)?|stories\/[^/]+(?:\/followups)?|reports\/.+)$/;
 const HOME_PARAMS = new Set(["channel", "category", "tag", "q"]);
 const POOL_PARAMS = new Set([...HOME_PARAMS, "tab", "page"]);
 const TIMELINE_PARAMS = new Set(["channel", "category", "tag", "limit", "cursor"]);
@@ -210,7 +219,7 @@ export function originCacheKey(path: string, search: string): string | null {
     if (SITE_QUERYLESS.test(route)) return path;
     if (route === "/timeline") return sortedKey(path, params, TIMELINE_PARAMS);
     if (route === "/pool") return sortedKey(path, params, POOL_PARAMS);
-    if (/^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
+    if (route === "/stories" || /^\/topics\/[^/]+$/.test(route)) return sortedKey(path, params, PAGE_PARAM);
   }
   if (new Set(params.keys()).size !== params.size) return path + search;
   return sortedKey(path, params);
@@ -219,7 +228,19 @@ export function originCacheKey(path: string, search: string): string | null {
 export function pageCacheKey(path: string, search: string): string {
   if (!search) return path;
   const route = path.replace(/\.data$/, "").replace(/^\/en(?=\/|$)/, "") || "/";
-  if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics)(?:\/.*)?)$/.test(route)) return path;
+  if (/^\/(?:hot|about|changelog|privacy|terms|more|starred|feedback|(?:items|story)\/.+|(?:daily|weekly|monthly|topics|stories|leaderboard|free-tokens)(?:\/.*)?)$/.test(route)) return path;
   const allow = route === "/" || route === "/_" ? HOME_PARAMS : route === "/all" ? POOL_PARAMS : undefined;
   return sortedKey(path, new URLSearchParams(search), allow, true);
+}
+
+const FAIL_OPEN_READ_PATH = /^\/(?:en\/)?leaderboard(?:\/|\.data|$)/;
+
+/**
+ * Public read-only snapshot pages backed by immutable disk bundles and periodic materialized indexes.
+ * They stay cached in SSR memory while PG LISTEN is paused or the SSE stream drops, and refresh via
+ * disk snapshot version broadcasts (`event: snapshot`) on switch or reconnect; all other routes stay
+ * strictly fail-closed.
+ */
+export function isFailOpenReadPath(pathname: string): boolean {
+  return FAIL_OPEN_READ_PATH.test(canonicalCachePath(pathname));
 }

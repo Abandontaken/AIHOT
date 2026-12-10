@@ -2,7 +2,7 @@
 // manual overrides and grouping, then record selected-set changes in the sync ledger.
 // Rebuilding only re-reads stored results; it never calls a model.
 import { addDays, beijingDate } from "@aihot/contracts/time";
-import { one, sql, type Tx } from "../db.ts";
+import { one, sql, type Db, type Tx } from "../db.ts";
 import { notifyPublicCache } from "../lib/cache-notify.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { collapseWhitespace, isChineseText } from "../lib/text.ts";
@@ -13,9 +13,13 @@ import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { shutdownSignal } from "../lib/shutdown.ts";
 import { emit } from "../modules.ts";
+import { type ArticleMediaFields, extractArticleRawMediaUrls, mediaShownBy, recordShownMedia, stopShowingMedia } from "../media/revocations.ts";
+import { isStrippedImage, normalizeStrippedImages } from "../media/imgproxy.ts";
+import { hasPicture } from "../content/cover.ts";
 import {
   bodyModeOf, channelOf, displayTags, isAwaitingReview, isIndexable, isOriginalSuppressed, isPoolEligible, isSelectable, isIndependentSelectedSource, mayRedistribute, publicSourceName, type SourceFacts,
 } from "./rules.ts";
+import { showsPost } from "./items.ts";
 import { foldableSelectionCondition, latestCompositeCondition, ownFactEvidenceCondition } from "./scope.ts";
 
 interface ArticleRow {
@@ -50,7 +54,7 @@ interface AnalysisRow {
   reason_zh: string | null;
   score: number | null;
   selected: boolean | null;
-  output: { suppressOriginal?: boolean; withdrawn?: boolean } | null;
+  output: { suppressOriginal?: boolean; summaryOnly?: boolean; strippedImages?: string[]; withdrawn?: boolean } | null;
 }
 
 interface OverrideRow {
@@ -76,6 +80,7 @@ interface PublicationRow {
   score: number | null;
   body_mode: string;
   suppress_original: boolean;
+  stripped_images: string[];
   syndicate: boolean;
   url: string;
   channel: string;
@@ -113,6 +118,55 @@ export interface PublishResult {
 
 function pickString(override: unknown, fallback: string | null): string | null {
   return typeof override === "string" && override.trim() !== "" ? override.trim() : fallback;
+}
+
+/** The publication facts that decide which of an article's own media its public pages show. */
+export interface ShownMediaState {
+  participation_mode: string;
+  visibility: string;
+  suppress_original: boolean;
+  body_mode: string;
+  channel: string;
+  stripped_images: string[] | null;
+}
+
+/** Only an editorial article whose original is public shows media: its full text, or the post pages show. */
+function showsMedia(s: ShownMediaState): boolean {
+  return s.participation_mode === "editorial" && s.visibility === "public" && !s.suppress_original && (s.body_mode === "full" || showsPost(s));
+}
+
+/**
+ * The upstream media URLs an article's public pages show (detail, cards, feeds): never a stripped unverified
+ * image, a cover the body's own picture replaces (withCover), or a translation of an older revision.
+ */
+export function shownMediaUrls(s: ShownMediaState, media: ArticleMediaFields & { translations: Array<string | null> }): string[] {
+  if (!showsMedia(s)) return [];
+  const urls = s.body_mode === "full"
+    ? extractArticleRawMediaUrls(hasPicture(media.body_html) ? { ...media, cover: null } : media, media.translations)
+    : extractArticleRawMediaUrls({ x_post: media.x_post });
+  return urls.filter((u) => !isStrippedImage(u, s.stripped_images));
+}
+
+/**
+ * Re-records what an article's public pages show after its media changed outside a publication (a new
+ * presentation, cover, verified body or translation). Call it after the transaction's last content write.
+ */
+export async function refreshShownMedia(db: Db, articleId: string): Promise<void> {
+  // The publication row lock orders this against a concurrent publish of the same article.
+  const [state] = await db<ShownMediaState[]>`
+    SELECT s.participation_mode, p.visibility, p.suppress_original, p.body_mode, p.channel, p.stripped_images
+    FROM publications p JOIN sources s ON s.id = p.source_id WHERE p.article_id = ${articleId} FOR UPDATE OF p`;
+  if (!state) return;
+  await recordShownMedia(db, articleId, showsMedia(state) ? shownMediaUrls(state, await articleMedia(db, articleId)) : []);
+}
+
+async function articleMedia(tx: Db, articleId: string): Promise<ArticleMediaFields & { translations: Array<string | null> }> {
+  const [row] = await tx<(ArticleMediaFields & { translations: Array<string | null> | null })[]>`
+    SELECT body_html, cover, media, x_post, x_article->>'html' AS x_article_html,
+      (SELECT array_agg(t.body_html) FROM translations t
+       WHERE t.article_id = a.id AND t.lang = 'zh' AND t.revision >= a.revision AND t.body_html IS NOT NULL) AS translations
+    FROM articles a WHERE a.id = ${articleId}`;
+  return { ...row, translations: row?.translations ?? [] };
 }
 
 function round1(n: number | null): number | null {
@@ -244,10 +298,16 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   const now = options.now ?? new Date();
 
   const f = override?.fields ?? {};
+  const hasXPost = !!article.x_post;
+  const channel = channelOf(source.kind, hasXPost);
   // While an editorial policy reviews material, an unanalysed revision withholds its new raw text and media
   // until that revision's own analysis commits; any vetted copy from the prior revision remains available.
   const awaitingReview = isAwaitingReview({ participationMode: source.participation_mode, revision: article.revision, analysisRevision: analysis?.input_revision });
-  const suppressOriginal = isOriginalSuppressed({ awaitingReview, override, analysis });
+  const suppressOriginal = isOriginalSuppressed({ awaitingReview, channel, override, analysis });
+  // When compliance only vetted the summary surface (e.g. summary-only source or low-score item),
+  // keep body_mode='summary' even if source licence, score, or suppressOriginal=false overrides exist,
+  // until a fresh analysis runs full body and vision compliance.
+  const summaryOnlyByAnalysis = !awaitingReview && analysis?.output?.summaryOnly === true;
   const withdrawnByAnalysis = analysis?.output?.withdrawn === true;
   const isChineseTitle = isChineseText(article.title, article.language);
   // An X post carries its Chinese in the summary and translation; without a Chinese title its own
@@ -281,11 +341,13 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   const selected = selectionCandidate && article.grouping_status === "complete"
     && (f.selected === true || article.selection_adds_value !== false);
   const reason = selected ? pickString(f.reason, original ? null : analysis?.reason_zh ?? null) : null;
-  const hasXPost = !!article.x_post;
-  const channel = channelOf(source.kind, hasXPost);
   const hasBody = !!article.body_text || !!article.x_post?.text || !!article.x_post?.media?.length || !!article.x_post?.quoted?.text;
-  const bodyMode = suppressOriginal ? "summary" : bodyModeOf(source, article.body_status, hasBody);
-  const syndicate = suppressOriginal ? false : mayRedistribute(source, bodyMode);
+  const bodyMode = suppressOriginal || summaryOnlyByAnalysis ? "summary" : bodyModeOf(source, article.body_status, hasBody);
+  const syndicate = suppressOriginal || summaryOnlyByAnalysis ? false : mayRedistribute(source, bodyMode);
+  // Unverified images stay stripped even when an older suppressOriginal=false override exists on the article.
+  const strippedImages = suppressOriginal || summaryOnlyByAnalysis
+    ? []
+    : normalizeStrippedImages(analysis?.output?.strippedImages);
   const originalTitle = suppressOriginal || (isChineseTitle && title === collapseWhitespace(article.title)) ? null : collapseWhitespace(article.title);
 
   // Waiting candidates are readable in the pool, with no selected seat, sync entry or push.
@@ -340,12 +402,17 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   const next = {
     source_id: source.id, first_party: source.tier === "T1",
     visibility, eligible, selected, selection_candidate: selectionCandidate, title: title ?? (suppressOriginal ? "" : collapseWhitespace(article.title)), original_title: originalTitle, summary, reason,
-    category, tags, score: round1(score), body_mode: bodyMode, suppress_original: suppressOriginal, story_id: membership?.story_id ?? null, fact_id: membership?.fact_id ?? null,
+    category, tags, score: round1(score), body_mode: bodyMode, suppress_original: suppressOriginal, stripped_images: strippedImages, story_id: membership?.story_id ?? null, fact_id: membership?.fact_id ?? null,
     indexable, url: article.url, channel, syndicate, published_at: article.published_at, discovered_at: article.discovered_at,
     timeline_at: article.timeline_at, backfill: article.backfill, sort_at: sortAt, visible_after: visibleAfter,
   };
-  const before = previous ? { ...previous, tags: [...previous.tags].sort(), score: previous.score === null ? null : Number(previous.score) } : null;
-  const after = { ...next, tags: [...next.tags].sort() };
+  const before = previous ? {
+    ...previous,
+    tags: [...previous.tags].sort(),
+    stripped_images: [...(previous.stripped_images ?? [])].sort(),
+    score: previous.score === null ? null : Number(previous.score),
+  } : null;
+  const after = { ...next, tags: [...next.tags].sort(), stripped_images: [...next.stripped_images].sort() };
   const changedFields = (Object.keys(after) as Array<keyof typeof after>).filter((key) => !before || stableJson(after[key]) !== stableJson(before[key]));
   const changed = changedFields.length > 0;
   const admissionFields = new Set<keyof typeof after>(["selected", "reason", "indexable", "story_id", "fact_id", "sort_at", "visible_after"]);
@@ -353,7 +420,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
     && (previous.story_id === null || previous.story_id === next.story_id)
     && (previous.fact_id === null || previous.fact_id === next.fact_id)
     && changedFields.every((key) => admissionFields.has(key));
-  const firstAnalysisFields = new Set<keyof typeof after>([...admissionFields, "eligible", "selection_candidate", "title", "original_title", "summary", "category", "tags", "score"]);
+  const firstAnalysisFields = new Set<keyof typeof after>([...admissionFields, "eligible", "selection_candidate", "title", "original_title", "summary", "category", "tags", "score", "stripped_images"]);
   const firstAnalysis = previous && !previous.eligible && !previous.summary && previous.visibility === "public" && visibility === "public" && eligible
     && (previous.story_id === null || previous.story_id === next.story_id)
     && (previous.fact_id === null || previous.fact_id === next.fact_id)
@@ -370,11 +437,11 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   await tx`
     INSERT INTO publications (article_id, analysis_id, revision, visibility, eligible, selected, selection_candidate, title, original_title, summary,
       reason, category, tags, score, source_id, channel, first_party, url, published_at, discovered_at, timeline_at, backfill,
-      selected_ready_at, visible_after, body_mode, suppress_original, syndicate, indexable, story_id, fact_id, search_text, sort_at, updated_at)
+      selected_ready_at, visible_after, body_mode, suppress_original, stripped_images, syndicate, indexable, story_id, fact_id, search_text, sort_at, updated_at)
     VALUES (${articleId}, ${analysis?.id ?? null}, ${revision}, ${visibility}, ${eligible}, ${selected}, ${selectionCandidate}, ${next.title},
       ${originalTitle}, ${summary}, ${reason}, ${category}, ${tags}, ${next.score}, ${source.id}, ${channel}, ${source.tier === "T1"},
       ${article.url}, ${article.published_at}, ${article.discovered_at}, ${article.timeline_at}, ${article.backfill},
-      ${selectedReadyAt}, ${visibleAfter}, ${bodyMode}, ${suppressOriginal}, ${syndicate}, ${indexable}, ${next.story_id}, ${next.fact_id}, ${searchText}, ${sortAt}, now())
+      ${selectedReadyAt}, ${visibleAfter}, ${bodyMode}, ${suppressOriginal}, ${strippedImages}, ${syndicate}, ${indexable}, ${next.story_id}, ${next.fact_id}, ${searchText}, ${sortAt}, now())
     ON CONFLICT (article_id) DO UPDATE SET
       analysis_id = EXCLUDED.analysis_id, revision = EXCLUDED.revision, visibility = EXCLUDED.visibility,
       eligible = EXCLUDED.eligible, selected = EXCLUDED.selected, selection_candidate = EXCLUDED.selection_candidate, title = EXCLUDED.title, original_title = EXCLUDED.original_title,
@@ -382,7 +449,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
       score = EXCLUDED.score, source_id = EXCLUDED.source_id, channel = EXCLUDED.channel, first_party = EXCLUDED.first_party,
       url = EXCLUDED.url, published_at = EXCLUDED.published_at, discovered_at = EXCLUDED.discovered_at,
       timeline_at = EXCLUDED.timeline_at, backfill = EXCLUDED.backfill, selected_ready_at = EXCLUDED.selected_ready_at,
-      visible_after = EXCLUDED.visible_after, body_mode = EXCLUDED.body_mode, suppress_original = EXCLUDED.suppress_original, syndicate = EXCLUDED.syndicate,
+      visible_after = EXCLUDED.visible_after, body_mode = EXCLUDED.body_mode, suppress_original = EXCLUDED.suppress_original, stripped_images = EXCLUDED.stripped_images, syndicate = EXCLUDED.syndicate,
       indexable = EXCLUDED.indexable, story_id = EXCLUDED.story_id, fact_id = EXCLUDED.fact_id,
       search_text = EXCLUDED.search_text, sort_at = EXCLUDED.sort_at, updated_at = now()
     WHERE (publications.analysis_id, publications.revision, publications.visibility, publications.eligible,
@@ -390,7 +457,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
         publications.reason, publications.category, publications.tags, publications.score,
         publications.source_id, publications.channel, publications.first_party, publications.url,
         publications.published_at, publications.discovered_at, publications.timeline_at, publications.backfill,
-        publications.selected_ready_at, publications.visible_after, publications.body_mode, publications.suppress_original, publications.syndicate,
+        publications.selected_ready_at, publications.visible_after, publications.body_mode, publications.suppress_original, publications.stripped_images, publications.syndicate,
         publications.indexable, publications.story_id, publications.fact_id, publications.search_text,
         publications.sort_at)
       IS DISTINCT FROM (EXCLUDED.analysis_id, EXCLUDED.revision, EXCLUDED.visibility, EXCLUDED.eligible,
@@ -398,7 +465,7 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
         EXCLUDED.reason, EXCLUDED.category, EXCLUDED.tags, EXCLUDED.score,
         EXCLUDED.source_id, EXCLUDED.channel, EXCLUDED.first_party, EXCLUDED.url,
         EXCLUDED.published_at, EXCLUDED.discovered_at, EXCLUDED.timeline_at, EXCLUDED.backfill,
-        EXCLUDED.selected_ready_at, EXCLUDED.visible_after, EXCLUDED.body_mode, EXCLUDED.suppress_original, EXCLUDED.syndicate,
+        EXCLUDED.selected_ready_at, EXCLUDED.visible_after, EXCLUDED.body_mode, EXCLUDED.suppress_original, EXCLUDED.stripped_images, EXCLUDED.syndicate,
         EXCLUDED.indexable, EXCLUDED.story_id, EXCLUDED.fact_id, EXCLUDED.search_text,
         EXCLUDED.sort_at)`;
 
@@ -431,6 +498,18 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
   if (previous?.fact_id && previous.fact_id !== membership?.fact_id) await settleSeats(tx, previous.fact_id, null, now);
   ledger = (await syncLedger(tx, articleId, now)) ?? ledger;
 
+  // Origin-side media revocation follows what public pages show: a 30-day signed /api/img-proxy URL stops
+  // answering at origin once no public article shows its image, and answers again when one does.
+  const shownState = { participation_mode: source.participation_mode, visibility, suppress_original: suppressOriginal, body_mode: bodyMode, channel, stripped_images: strippedImages };
+  await recordShownMedia(tx, articleId, showsMedia(shownState) ? shownMediaUrls(shownState, await articleMedia(tx, articleId)) : [], now.getTime());
+
+  // Selective stripping (an unverified image) purges this article's pages and feeds at once.
+  const prevStrippedSet = new Set(previous?.stripped_images ?? []);
+  const hiddenBefore = !!previous && (previous.visibility !== "public" || previous.suppress_original);
+  const showsPostBefore = !!previous && !hiddenBefore && showsPost({ channel: previous.channel, body_mode: previous.body_mode, suppress_original: previous.suppress_original });
+  const newlyStripped = !!previous && !hiddenBefore && (previous.body_mode === "full" || showsPostBefore)
+    ? strippedImages.filter((u) => /^https?:\/\//i.test(u) && !prevStrippedSet.has(u))
+    : [];
   const wasPublic = !!previous && previous.visibility !== "withdrawn" && previous.eligible;
   const reduced =
     wasPublic &&
@@ -438,8 +517,13 @@ async function writePublication(tx: Tx, articleId: string, options: PublishOptio
       (previous!.visibility === "public" && visibility !== "public") ||
       (previous!.selected && !selected) ||
       (previous!.body_mode === "full" && bodyMode !== "full") ||
-      (!previous!.suppress_original && suppressOriginal));
-  return { result: { articleId, changed, changeKind, selected, visibility, ledger, reduced }, existed: !!previous, previousStoryId: previous?.story_id ?? null };
+      (!previous!.suppress_original && suppressOriginal) ||
+      newlyStripped.length > 0);
+  return {
+    result: { articleId, changed, changeKind, selected, visibility, ledger, reduced },
+    existed: !!previous,
+    previousStoryId: previous?.story_id ?? null,
+  };
 }
 
 /**
@@ -463,16 +547,36 @@ export async function republishSource(sourceId: string, onProgress?: (done: numb
   let changed = 0;
   let reduced = 0;
   for (;;) {
-    const batch = await sql<{ article_id: string }[]>`
-      SELECT article_id FROM publications WHERE source_id = ${sourceId} AND article_id > ${after} ORDER BY article_id LIMIT 500`;
+    const batch = await sql<{ article_id: string; body_mode: string }[]>`
+      SELECT article_id, body_mode FROM publications WHERE source_id = ${sourceId} AND article_id > ${after} ORDER BY article_id LIMIT 500`;
     if (batch.length === 0) break;
+    const batchNow = new Date();
+    const [source] = await sql<Pick<SourceFacts, "participation_mode" | "kind" | "site_fulltext">[]>`
+      SELECT participation_mode, kind, site_fulltext FROM sources WHERE id = ${sourceId}`;
+    // Pre-revoke, in one transaction and notification, what this batch's articles stop showing (and no
+    // other article shows) before their own commits, so media processes never serve it in between.
+    if (source && (source.participation_mode !== "editorial" || !source.site_fulltext)) {
+      const nonEditorial = source.participation_mode !== "editorial";
+      const targetIds = nonEditorial
+        ? batch.map((b) => b.article_id)
+        : batch.filter((b) => b.body_mode === "full").map((b) => b.article_id);
+      let stopping = await mediaShownBy(targetIds);
+      // Without full-text rights an X item still shows its post where pages show posts.
+      if (!nonEditorial && stopping.length > 0 && showsPost({ channel: "x", body_mode: "summary", suppress_original: false })) {
+        const posts = await sql<{ x_post: ArticleMediaFields["x_post"] }[]>`
+          SELECT x_post FROM articles WHERE id = ANY(${targetIds}::text[]) AND x_post IS NOT NULL`;
+        const kept = new Set(posts.flatMap((p) => extractArticleRawMediaUrls({ x_post: p.x_post })));
+        stopping = stopping.filter((u) => !kept.has(u));
+      }
+      if (stopping.length > 0) await sql.begin((tx) => stopShowingMedia(tx, targetIds, stopping, batchNow.getTime()));
+    }
     for (const { article_id } of batch) {
       // Stopping mid-way is safe: the job is retried after the restart and re-derives from the start.
       if (shutdownSignal.signal.aborted) throw new Error("worker is stopping; republish resumes after restart");
       // The source job refreshes all its exits once when the batch is complete.
-      const r = await sql.begin(tx => publishArticleTx(tx, article_id));
-      if (r?.changed) changed += 1;
-      if (r?.reduced) reduced += 1;
+      const published = await sql.begin(tx => writePublication(tx, article_id, { now: batchNow }));
+      if (published?.result.changed) changed += 1;
+      if (published?.result.reduced) reduced += 1;
     }
     done += batch.length;
     after = batch[batch.length - 1]!.article_id;

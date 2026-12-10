@@ -7,16 +7,21 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { ZodError } from "zod";
 import { closeDb, sql } from "@aihot/backend/db";
+import { upsertMaterial } from "@aihot/backend/content/materials";
+import { queueProcessing } from "@aihot/backend/jobs/content";
+import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { defineServerModule, installModules } from "@aihot/backend/modules";
 import { createSource, listSources, sourceDetail, updateSource } from "@aihot/backend/admin/sources";
 import { adaptIntervals } from "@aihot/backend/sources/collect";
+import { tweetToCandidate } from "@aihot/backend/sources/x";
 
-installModules([defineServerModule({
+const BASE_MODULES = [defineServerModule({
   name: "watcher",
   sourceUses: { watch: { label: "盯梢", minutes: 20 }, slow: { label: "慢慢看", minutes: 90 } },
-})]);
+})];
+installModules(BASE_MODULES);
 const T = tag();
-after(closeDb);
+after(async () => { await stopBoss(); await closeDb(); });
 
 const feed = (id: string, uses?: string[]) => ({
   id: `uses-${id}-${T}`, name: `用途 ${id} ${T}`, kind: "rss", config: { feedUrl: `https://example.com/${id}-${T}.xml` }, ...(uses ? { uses } : {}),
@@ -97,33 +102,107 @@ test("a source given a use, or created with one, keeps the use's pace from then 
 });
 
 test("a use's pace speeds its sources up, never slows the news pipeline's pace and keeps a paid listing's floor", async () => {
-  // Accounts read by shard: a plain query and a watermark.
-  const x = (id: string, mode: string, uses: string[]) => sql`
-    INSERT INTO sources (id, name, kind, config, participation_mode, uses, interval_minutes, cursor)
-    VALUES (${`uses-${id}-${T}`}, ${id}, 'x_search', ${sql.json({ query: `from:${id.split("-").map((w) => w[0]).join("")}${T.slice(-8)} -filter:replies` })}, ${mode}, ${uses}, 45, ${sql.json({ lastTweetId: "1" })})`;
-  await x("isolated-watch", "isolated", ["watch"]);
-  await x("isolated-slow", "isolated", ["slow"]);
-  await x("isolated-alone", "isolated", []);
-  await x("editorial-watch", "editorial", ["watch"]);
-  await x("editorial-slow", "editorial", ["slow"]);
-  await x("hot-alone", "hot_signal", []);
-  await x("hot-watch", "hot_signal", ["watch"]);
-  await x("hot-slow", "hot_signal", ["slow"]);
-  await sql`
-    INSERT INTO sources (id, name, kind, config, participation_mode, uses, interval_minutes)
-    VALUES (${`uses-jina-${T}`}, 'jina', 'web_list', ${sql.json({ url: `https://r.jina.ai/https://example.com/list-${T}` })}, 'isolated', ${["watch"]}, 45)`;
-  await adaptIntervals();
-  const minutes = Object.fromEntries((await sql<{ id: string; interval_minutes: number }[]>`
-    SELECT id, interval_minutes FROM sources WHERE id LIKE ${`uses-%-${T}`}`).map((r) => [r.id.slice(5, -T.length - 1), r.interval_minutes]));
-  assert.equal(minutes["isolated-watch"], 20, "the use asks for twenty minutes");
-  assert.equal(minutes["isolated-slow"], 90, "outside the news only its use reads it, at the use's pace however slow");
-  assert.equal(minutes["isolated-alone"], 60, "nothing asks: the shard's own pace");
-  assert.equal(minutes["editorial-watch"], 20, "faster than the news pipeline's half hour");
-  assert.equal(minutes["editorial-slow"], 30, "a slower use leaves the news pipeline's pace alone");
-  assert.equal(minutes["hot-alone"], 120, "pure hot-signal shards read every two hours");
-  assert.equal(minutes["hot-watch"], 20, "a faster use speeds up a hot-signal shard");
-  assert.equal(minutes["hot-slow"], 60, "module-used hot-signal shards stay hourly even when the use accepts slower");
-  assert.equal(minutes["jina"], 60, "listings paid per read stay hourly");
+  installModules([defineServerModule({
+    name: "watcher",
+    sourceUses: {
+      watch: { label: "盯梢", minutes: 20 },
+      slow: { label: "慢慢看", minutes: 90 },
+      idle: { label: "慢盯", minutes: 180 },
+      live: { label: "实时", minutes: 180, unfilteredX: true },
+    },
+  })]);
+  try {
+    // Accounts read by shard: a plain query and a watermark.
+    const x = (id: string, mode: string, uses: string[], tier = "T2") => sql`
+      INSERT INTO sources (id, name, kind, config, tier, participation_mode, uses, interval_minutes, cursor)
+      VALUES (${`uses-${id}-${T}`}, ${id}, 'x_search', ${sql.json({ query: `from:${id.split("-").map((w) => w[0]).join("")}${T.slice(-8)} -filter:replies` })}, ${tier}, ${mode}, ${uses}, 45, ${sql.json({ lastTweetId: "1" })})`;
+    await x("isolated-watch", "isolated", ["watch"]);
+    await x("isolated-slow", "isolated", ["slow"]);
+    await x("isolated-idle", "isolated", ["idle"]);
+    await x("isolated-alone", "isolated", []);
+    await x("editorial-watch", "editorial", ["watch"]);
+    await x("editorial-slow", "editorial", ["slow"]);
+    await x("hot-alone", "hot_signal", []);
+    await x("hot-watch", "hot_signal", ["watch"]);
+    await x("hot-slow", "hot_signal", ["slow"]);
+    await x("hot-idle", "hot_signal", ["idle"]);
+    await x("hot-t1-idle", "hot_signal", ["idle"], "T1");
+    await x("hot-live", "hot_signal", ["live"]);
+    await sql`
+      INSERT INTO sources (id, name, kind, config, participation_mode, uses, interval_minutes)
+      VALUES (${`uses-jina-${T}`}, 'jina', 'web_list', ${sql.json({ url: `https://r.jina.ai/https://example.com/list-${T}` })}, 'isolated', ${["watch"]}, 45)`;
+    await adaptIntervals();
+    const minutes = Object.fromEntries((await sql<{ id: string; interval_minutes: number }[]>`
+      SELECT id, interval_minutes FROM sources WHERE id LIKE ${`uses-%-${T}`}`).map((r) => [r.id.slice(5, -T.length - 1), r.interval_minutes]));
+    assert.equal(minutes["isolated-watch"], 20, "the use asks for twenty minutes");
+    assert.equal(minutes["isolated-slow"], 90, "outside the news only its use reads it, at the use's pace however slow");
+    assert.equal(minutes["isolated-idle"], 180, "isolated X keeps slow 180m module pace");
+    assert.equal(minutes["isolated-alone"], 60, "nothing asks: the shard's own pace");
+    assert.equal(minutes["editorial-watch"], 20, "faster than the news pipeline's half hour");
+    assert.equal(minutes["editorial-slow"], 30, "a slower use leaves the news pipeline's pace alone");
+    assert.equal(minutes["hot-alone"], 120, "pure hot-signal shards read every two hours");
+    assert.equal(minutes["hot-watch"], 20, "a faster use speeds up a hot-signal shard");
+    assert.equal(minutes["hot-slow"], 90, "filtered hot-signal shards keep 120m baseline and only speed up to the use's 90m pace");
+    assert.equal(minutes["hot-idle"], 120, "a slower 180m module use never amplifies T2 hot-signal shards down to 60m");
+    assert.equal(minutes["hot-t1-idle"], 60, "official T1 hot-signal accounts stay unfiltered at hourly cadence");
+    assert.equal(minutes["hot-live"], 60, "a use explicitly requesting unfilteredX stays at hourly cadence");
+    assert.equal(minutes["jina"], 60, "listings paid per read stay hourly");
+  } finally {
+    installModules(BASE_MODULES);
+  }
+});
+
+test("needsBody pre-filters non-editorial body extraction while leaving editorial and unfiltered uses untouched", async () => {
+  installModules([defineServerModule({
+    name: "watcher",
+    sourceUses: {
+      filtered: {
+        label: "筛正文",
+        minutes: 180,
+        needsBody: (post) => /free|免费/i.test(`${post.title} ${post.excerpt ?? ""} ${post.bodyText ?? ""}`),
+      },
+      whole: { label: "全量", minutes: 180 },
+    },
+  })]);
+  try {
+    const mk = (id: string, kind: "web_list" | "x_search", mode: "isolated" | "hot_signal" | "editorial", uses: string[]) => sql`
+      INSERT INTO sources (id, name, kind, config, tier, participation_mode, uses, next_fetch_at)
+      VALUES (${`gate-${id}-${T}`}, ${id}, ${kind}, ${sql.json(kind === "web_list" ? { url: `https://example.com/${id}` } : { query: `from:u${id.replace(/\W/g, "")} -filter:replies` })}, 'T2', ${mode}, ${uses}, '2100-01-01')`;
+    await mk("iso-web", "web_list", "isolated", ["filtered"]);
+    await mk("hs-web", "web_list", "hot_signal", ["filtered"]);
+    await mk("ed-web", "web_list", "editorial", ["filtered"]);
+    await mk("iso-both", "web_list", "isolated", ["filtered", "whole"]);
+    await mk("iso-x", "x_search", "isolated", ["filtered"]);
+
+    const routed = async (sourceId: string, title: string, suffix: string, xText?: string) => {
+      const mat = xText
+        ? {
+            ...tweetToCandidate({
+              id_str: suffix, tweet_created_at: new Date().toISOString(), full_text: `${xText} https://t.co/a`, lang: "zh",
+              user: { name: "u", screen_name: "u" },
+              entities: { urls: [{ url: "https://t.co/a", expanded_url: `https://x.com/i/article/${suffix}` }] },
+            }),
+            sourceId: `gate-${sourceId}-${T}`,
+            via: "fetch" as const,
+          }
+        : { sourceId: `gate-${sourceId}-${T}`, url: `https://example.com/${sourceId}/${suffix}-${T}`, title, publishedAt: new Date(Date.now() - 60_000), bodyStatus: "pending" as const, via: "fetch" as const };
+      const { articleId } = await upsertMaterial(mat);
+      await queueProcessing(articleId);
+      return (await sql<{ name: string }[]>`SELECT name FROM pgboss.job WHERE singleton_key = ${articleId} ORDER BY created_on DESC LIMIT 1`)[0]?.name;
+    };
+
+    assert.equal(await routed("iso-web", "普通的框架发布公告", "1"), QUEUES.groupSignal, "irrelevant isolated web_list skips extractBody");
+    assert.equal(await routed("iso-web", "新用户免费领 100 万 Token", "2"), QUEUES.extractBody, "matching isolated web_list extracts body");
+    assert.equal(await routed("hs-web", "普通的行业新闻讨论", "3"), QUEUES.groupSignal, "irrelevant hot_signal web_list skips extractBody");
+    assert.equal(await routed("hs-web", "Free API credits announced", "4"), QUEUES.extractBody, "matching hot_signal web_list extracts body");
+    assert.equal(await routed("ed-web", "普通的编辑新闻报道", "5"), QUEUES.extractBody, "editorial sources are never pre-filtered");
+    assert.equal(await routed("iso-both", "普通的文章标题", "6"), QUEUES.extractBody, "a co-attached unfiltered use still requests the full body");
+    const baseId = BigInt(Date.now()) * 1000n;
+    assert.equal(await routed("iso-x", "", String(baseId + 1n), "今天聊聊架构设计心得"), QUEUES.groupSignal, "irrelevant isolated X Article skips paid extraction");
+    assert.equal(await routed("iso-x", "", String(baseId + 2n), "这个厂商免费送额度"), QUEUES.extractBody, "matching isolated X Article still extracts");
+  } finally {
+    installModules(BASE_MODULES);
+  }
 });
 
 test("the source list shows health and the failure reason, failing sources first", async () => {
@@ -174,4 +253,46 @@ test("free T1 editorial HTTP sources default to and adapt to 10-minute intervals
     SELECT id, interval_minutes FROM sources WHERE id IN (${freeT1.source.id}, ${paidT1.source.id})`).map((r) => [r.id, r.interval_minutes]));
   assert.equal(rows[freeT1.source.id], 10, "adaptIntervals tightens quiet free T1 editorial HTTP sources to 10 minutes");
   assert.equal(rows[paidT1.source.id], 60, "active paid Jina listings never drop below the 60-minute floor");
+});
+
+test("adaptIntervals backs off non-T1 sources silent for 14+ days while keeping fresh, T1, discovery-active, and module-paced sources fast", async () => {
+  const mk = async (id: string, kind: "rss" | "web_list", tier: "T1" | "T2", mode: "editorial" | "hot_signal", url: string, createdDaysAgo: number, uses: string[] = [], intervalMinutes = 30, nextFetchHours = 0) => {
+    const fullId = `dormant-${id}-${T}`;
+    const config = kind === "rss" ? { feedUrl: url } : { url, itemSelector: "a", linkSelector: "a" };
+    await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, uses, interval_minutes, created_at, next_fetch_at)
+      VALUES (${fullId}, ${id}, ${kind}, ${sql.json(config)}, ${tier}, ${mode}, ${uses}, ${intervalMinutes},
+        now() - make_interval(days => ${createdDaysAgo}),
+        CASE WHEN ${nextFetchHours} > 0 THEN now() + make_interval(hours => ${nextFetchHours}) ELSE NULL END)`;
+    return fullId;
+  };
+  const quietEd = await mk("quiet-ed", "rss", "T2", "editorial", `https://example.com/qe-${T}.xml`, 20);
+  const newEd = await mk("new-ed", "rss", "T2", "editorial", `https://example.com/ne-${T}.xml`, 3);
+  const quietT1 = await mk("quiet-t1", "rss", "T1", "editorial", `https://example.com/qt1-${T}.xml`, 20);
+  const quietT1Jina = await mk("quiet-t1-jina", "web_list", "T1", "editorial", `https://r.jina.ai/https://example.com/qt1j-${T}`, 20);
+  const quietSig = await mk("quiet-sig", "rss", "T2", "hot_signal", `https://example.com/qs-${T}.xml`, 20);
+  const quietJina = await mk("quiet-jina", "web_list", "T2", "editorial", `https://r.jina.ai/https://example.com/qj-${T}`, 20);
+  const watchedEd = await mk("watched-ed", "rss", "T2", "editorial", `https://example.com/we-${T}.xml`, 20, ["watch"]);
+  const aggActive = await mk("agg-active", "rss", "T2", "editorial", `https://example.com/agg-${T}.xml`, 20, [], 180, 3);
+
+  // An aggregator whose recent discovery was attributed to quietT1 is active via article_discoveries, not dormant.
+  const attrId = `attr-${T}`;
+  await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at, backfill)
+    VALUES (${attrId}, ${quietT1}, ${attrId}, ${`https://example.com/${attrId}`}, 'Attributed', now() - interval '2 days', now() - interval '2 days', false)`;
+  await sql`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
+    VALUES (${attrId}, ${aggActive}, 'fetch', now() - interval '2 days')`;
+
+  await adaptIntervals();
+  const rows = Object.fromEntries((await sql<{ id: string; interval_minutes: number; next_fetch_at: Date | null }[]>`
+    SELECT id, interval_minutes, next_fetch_at FROM sources
+    WHERE id IN ${sql([quietEd, newEd, quietT1, quietT1Jina, quietSig, quietJina, watchedEd, aggActive])}`).map((r) => [r.id, r]));
+  assert.equal(rows[quietEd]!.interval_minutes, 180, "14d-dormant T2 editorial feed backs off to 3h");
+  assert.equal(rows[newEd]!.interval_minutes, 60, "recently added T2 editorial feed stays at 1h");
+  assert.equal(rows[quietT1]!.interval_minutes, 10, "free T1 editorial HTTP stays at 10m");
+  assert.equal(rows[quietT1Jina]!.interval_minutes, 120, "paid T1 editorial listing keeps 2h ceiling instead of 4h backoff");
+  assert.equal(rows[quietSig]!.interval_minutes, 360, "14d-dormant non-sharded hot_signal backs off to 6h");
+  assert.equal(rows[quietJina]!.interval_minutes, 240, "14d-dormant non-T1 paid Jina listing backs off to 4h");
+  assert.equal(rows[watchedEd]!.interval_minutes, 20, "module use pace still overrides dormant backoff");
+  assert.equal(rows[aggActive]!.interval_minutes, 60, "source with recent article_discoveries is not treated as dormant");
+  assert.ok(rows[aggActive]!.next_fetch_at && rows[aggActive]!.next_fetch_at.getTime() <= Date.now() + 65 * 60_000,
+    "recovering to a shorter interval pulls an existing far next_fetch_at forward");
 });

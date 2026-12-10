@@ -78,6 +78,10 @@ export interface LlmsLines {
   guideClients?: string[];
   /** Ways in of its own beside MCP, RSS and the API, a line each after the guide's. */
   ways?: string[];
+  /** Registered canonical paths currently returning 404 on Chinese (e.g. below minimum live item thresholds), omitted from /llms.txt. */
+  inactiveZhPaths?: string[];
+  /** Registered canonical paths currently returning 404 on English (e.g. below minimum live item thresholds), omitted from /en/llms.txt. */
+  inactiveEnPaths?: string[];
 }
 
 /**
@@ -119,11 +123,24 @@ export interface EngineHooks {
    * An article's public content changed; a former event is included when its membership moved.
    * `reduced`: something public is now shown less, as publication judged it (`PublishResult`).
    */
-  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[] }, tx: Db) => Promise<void>;
+  articleChanged: (change: { id: string; kind: "detail" | "body" | "content"; reduced?: boolean; reason: string; previousStoryIds?: number[]; extraMediaUrls?: string[] }, tx: Db) => Promise<void>;
   /** A source's articles were published again after changing its public metadata or permissions. */
   sourceRepublished: (change: { sourceId: string }) => Promise<void>;
+  /**
+   * Upstream media newly revoked at origin (media_revocations rows inserted, not just extended): their signed
+   * /api/img-proxy copies must leave the edge. Committed with the revocation, so a retried job never loses one.
+   */
+  mediaRevoked: (change: { urls: string[] }, tx: Db) => Promise<void>;
+  /** A source left `editorial` participation mode inside the admin edit transaction (before async republish finishes). */
+  sourceLeftEditorial: (change: { sourceId: string }, tx: Db) => Promise<void>;
   /** A report was published, or what one shows changed. */
   reportsChanged: (change: { reason: string }, tx: Db) => Promise<void>;
+  /** One or more stories changed outside an article publication (digest updated/cleared, or stories merged). */
+  storyChanged: (change: { publicIds: string[]; reason: string }, tx: Db) => Promise<void>;
+  /** A module's public data changed and its cached surfaces need invalidation. */
+  moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string }, tx: Db) => Promise<void>;
+  /** The English worker stored one or more newly translated texts in english_copy. */
+  englishStored: (change: { stored: number }) => Promise<void>;
   /** The api answered a request. Never awaited and must not throw. */
   requestAnswered: (req: FastifyRequest, reply: FastifyReply, path: string) => void;
   /**
@@ -150,13 +167,46 @@ export interface ServerErrorEvent {
   ua?: string;
 }
 
+/** Lightweight article summary available before remote body extraction runs (sources/uses.ts, jobs/content.ts). */
+export interface SourceBodyCheck {
+  title: string;
+  excerpt: string | null;
+  bodyText: string | null;
+  url: string;
+}
+
 /** A use of sources a module declares (ServerModule.sourceUses). */
 export interface SourceUse {
   /** Its name in the admin's source list. */
   label: string;
   /** The longest it lets its sources wait between reads, in minutes; a faster pace of their own stays. */
   minutes?: number;
+  /**
+   * Whether hot_signal X accounts serving this use need unfiltered, real-time reads (`min_faves:0`,
+   * no maturity delay) rather than keeping hot_signal's engagement-filtered delayed shards.
+   * Omit or false: T2 hot_signal X accounts keep filtered 120m shards while T1/T1_5 official accounts stay unfiltered.
+   */
+  unfilteredX?: boolean;
+  /**
+   * When a non-editorial source only extracts full bodies for this use, decide from what the listing
+   * already gave whether fetching the article page or X Article is worth the cost. Omit to read every post whole.
+   */
+  needsBody?: (post: SourceBodyCheck) => boolean;
+  /** Optional source config keys owned by this module (validated in `sources/config-keys.ts` across all source kinds). */
+  configKeys?: Record<string, (value: unknown) => boolean>;
 }
+
+/** Input for a module's deterministic pre-model feedback guard (operations/feedback.ts). */
+export interface FeedbackCheck {
+  content: string;
+  hasScreenshot: boolean;
+  pagePath: string | null;
+}
+
+/** Decision from a module's deterministic feedback guard: protect from auto-drop, auto-settle as spam, or defer to the model. */
+export type FeedbackGuardVerdict =
+  | { action: "keep" }
+  | { action: "spam"; reason: string };
 
 /** What a topic page asks a module's part of it (publication/topics.ts loadTopicPage). */
 export interface TopicPageAsk {
@@ -195,6 +245,8 @@ export interface ServerModule {
   independentSelectedEchoes?: Readonly<Record<string, string>>;
   /** Its HTTP routes, and hooks on the app such as what to flush when it closes, registered before the engine's v1 fallbacks (apps/api/src/app.ts). */
   http?: (app: FastifyInstance) => void;
+  /** Worker startup hook (runs after queues, schedules and heartbeat are live). */
+  start?: () => Promise<void>;
   /** Flushes any in-memory buffers on non-HTTP process shutdown (worker, media). */
   stop?: () => Promise<void>;
   agent?: {
@@ -275,6 +327,12 @@ export interface ServerModule {
    * of the internal chat, and only their screenshots go to Feishu. It wakes whoever handles them (`alerts`).
    */
   feedbackPages?: readonly string[];
+  /**
+   * Deterministic pre-model guard for reports from its `feedbackPages` (operations/feedback.ts):
+   * `"keep"` protects valid reports from model auto-drops (skipping the model call), `"spam"` settles
+   * unambiguous spam with the given audit reason at zero model cost, and `null` defers to the noise model.
+   */
+  feedbackGuard?: (fb: FeedbackCheck) => FeedbackGuardVerdict | null;
   /** Publication suitability review before analysis, translation or event digests are stored (editorial/analyze.ts, editorial/translate.ts, events/digest.ts). */
   editorial?: EditorialPolicy;
 }
@@ -310,6 +368,7 @@ export function installModules(modules: readonly ServerModule[]): void {
   assertUniqueKeys("model step", modules.flatMap((m) => Object.keys(m.models ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("provider", modules.flatMap((m) => Object.keys(m.providers ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("source use", modules.flatMap((m) => Object.keys(m.sourceUses ?? {}).map((k) => [k, m.name] as const)));
+  assertUniqueKeys("source config key", modules.flatMap((m) => Object.values(m.sourceUses ?? {}).flatMap((u) => Object.keys(u.configKeys ?? {}).map((k) => [k, m.name] as const))));
   assertUniqueKeys("source kind", modules.flatMap((m) => Object.keys(m.sourceKinds ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("schedule", modules.flatMap((m) => (m.schedules ?? []).map((s) => [s.name, m.name] as const)));
   assertUniqueKeys("queue", modules.flatMap((m) => (m.queues ?? []).map((q) => [q.name, m.name] as const)));
@@ -340,6 +399,17 @@ export function notifyServerError(event: ServerErrorEvent): void {
   }
 }
 
+export async function startModules(): Promise<void> {
+  for (const m of installed) {
+    if (!m.start) continue;
+    try {
+      await m.start();
+    } catch (error) {
+      notifyServerError({ source: "worker", phase: "job", msg: `module ${m.name} start failed`, error, job: `${m.name}.start` });
+    }
+  }
+}
+
 export async function stopModules(): Promise<void> {
   for (const m of installed) {
     await m.stop?.().catch(() => {});
@@ -357,6 +427,9 @@ export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered
   } else if (hook === "reportsChanged") {
     const [, tx] = args as Parameters<EngineHooks["reportsChanged"]>;
     await notifyPublicCache("reports", tx);
+  } else if (hook === "storyChanged") {
+    const [, tx] = args as Parameters<EngineHooks["storyChanged"]>;
+    await notifyPublicCache("lists", tx);
   }
   for (const m of installed) {
     const handler = m.on?.[hook] as ((...a: Parameters<EngineHooks[K]>) => Promise<void>) | undefined;
