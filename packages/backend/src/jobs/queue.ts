@@ -27,7 +27,6 @@ export interface JobData {
   "events.digest": { storyId: number };
   "sources.fetch": { sourceId: string; force?: boolean };
   "sources.fetch-x": { key: string; sourceIds: string[] };
-  "sources.mp": { sourceId: string; reason?: "schedule" | "manual" };
   "notify.selected": { articleId: string; attempt?: number };
   "publication.republish-source": { sourceId: string };
   "media.prepare": { articleId: string } | { url: string; mode: string; format?: "avif" | "mp4" };
@@ -44,7 +43,6 @@ export const QUEUES = {
   rematch: "events.rematch",
   fetchSource: "sources.fetch",
   fetchXShard: "sources.fetch-x",
-  mpCheck: "sources.mp",
   notifySelected: "notify.selected",
   republishSource: "publication.republish-source",
   prepareMedia: "media.prepare",
@@ -93,7 +91,6 @@ export const QUEUE_OPTIONS: Record<QueueName, QueueOptions> = {
   [QUEUES.digest]: { notify: true, policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 900 },
   [QUEUES.fetchSource]: { notify: true, policy: "short", retryLimit: 0, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
   [QUEUES.fetchXShard]: { notify: true, policy: "short", retryLimit: 0, expireInSeconds: 900, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
-  [QUEUES.mpCheck]: { notify: true, policy: "short", retryLimit: 3, retryDelay: 60, retryBackoff: true, expireInSeconds: 600 },
   [QUEUES.notifySelected]: { notify: true, policy: "short", retryLimit: 0, expireInSeconds: 300 },
   [QUEUES.republishSource]: { notify: true, policy: "short", retryLimit: 2, retryDelay: 60, expireInSeconds: 3600 },
   [QUEUES.prepareMedia]: { notify: true, policy: "short", retryLimit: 1, retryDelay: 120, expireInSeconds: 600, deleteAfterSeconds: MIN_QUEUE_DELETE_AFTER_SECONDS },
@@ -189,6 +186,9 @@ function queueOptionsChanged(existing: Awaited<ReturnType<PgBoss["getQueue"]>>, 
 }
 
 export async function ensureQueue(name: string, options: QueueOptions = QUEUE_OPTIONS[name as QueueName] ?? {}): Promise<void> {
+  if (name.startsWith("cron.")) {
+    throw new Error(`Refusing to create pg-boss cron queue "${name}": register scheduled tasks in packages/backend/src/jobs/scheduler.ts instead`);
+  }
   if (ensured.has(name)) return;
   const b = await getBoss();
   const existing = await b.getQueue(name);
@@ -246,7 +246,7 @@ export async function retryReleasedReceiptJobs(): Promise<number> {
 /** The worker's handler for one queue (jobs/*.ts), called with each job's data. */
 export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: WorkOptions, handler: (data: JobData[Q]) => Promise<unknown>): Promise<void> {
   await ensureQueue(name);
-  await boss.work<JobData[Q]>(name, options, async ([job]) => {
+  await boss.work<JobData[Q]>(name, { notifyPollingIntervalSeconds: 60, ...options }, async ([job]) => {
     if (!job) return undefined;
     const started = performance.now();
     try {
@@ -267,7 +267,7 @@ export async function work<Q extends QueueName>(boss: PgBoss, name: Q, options: 
 export async function workModuleQueues(boss: PgBoss): Promise<void> {
   for (const queue of serverModules().flatMap((m) => m.queues ?? [])) {
     await ensureQueue(queue.name, { notify: true, ...queue.options });
-    await boss.work(queue.name, { ...queue.worker, perJobResults: true }, async (jobs) => {
+    await boss.work(queue.name, { notifyPollingIntervalSeconds: 60, ...queue.worker, perJobResults: true }, async (jobs) => {
       const started = performance.now();
       try {
         const output = await queue.run(jobs.map(job => job.data) as never[]);

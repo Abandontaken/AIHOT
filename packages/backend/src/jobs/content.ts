@@ -119,12 +119,15 @@ export function needsGrouping(m: { participationMode: string; historical: boolea
  * never reaches public surfaces). Returns whether it is discussion evidence to group.
  */
 export async function settleNonEditorial(articleId: string): Promise<{ group: boolean }> {
-  const [row] = await sql<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
+  const [row] = await sql<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date; has_pub: boolean }[]>`
     UPDATE articles a SET processing_state = 'skipped', processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
     FROM sources s WHERE s.id = a.source_id AND a.id = ${articleId} AND s.participation_mode <> 'editorial'
-    RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at`;
+    RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at,
+      EXISTS (SELECT 1 FROM publications p WHERE p.article_id = a.id) AS has_pub`;
   if (!row) return { group: false };
-  await publishArticle(articleId);
+  // Non-editorial material (hot_signal / isolated) never creates new publication rows; only an
+  // existing row (from an editorial source later downgraded) is updated so old visibility retracts.
+  if (row.has_pub) await publishArticle(articleId);
   return { group: needsGrouping({ participationMode: row.participation_mode, historical: isHistorical(row) }) };
 }
 
@@ -165,8 +168,17 @@ async function processRevision(articleId: string, row: NonNullable<Awaited<Retur
       return { state: "fetching-body" };
     }
     if (result.stale) return { state: "stale" }; // the newer revision has its own job
-    await publishArticle(articleId);
-    if (needsGrouping({ participationMode: row.participation_mode, historical: row.historical, relevance: result.output.relevance })) await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: articlePriority({ signal: false, historical: row.historical }) });
+    const willGroup = needsGrouping({ participationMode: row.participation_mode, historical: row.historical, relevance: result.output.relevance });
+    if (willGroup) {
+      // Brand-new editorial reports publish once after grouping settles fact_id/story_id/selected,
+      // eliminating redundant double publications/pool_search writes and cache purges. Existing
+      // rows (revisions, re-evaluations, withdrawals) publish immediately so stale copy retracts at once.
+      const [existingPub] = await sql`SELECT 1 FROM publications WHERE article_id = ${articleId}`;
+      if (existingPub || result.output.withdrawn) await publishArticle(articleId);
+      await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: articlePriority({ signal: false, historical: row.historical }) });
+    } else {
+      await publishArticle(articleId);
+    }
     await sql`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
               WHERE id = ${articleId} AND revision = ${row.revision}`;
     return { state: result.output.relevance };

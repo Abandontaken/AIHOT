@@ -8,6 +8,7 @@ import type { z } from "zod";
 import type { MentionTarget } from "@aihot/contracts/mentions";
 import type { Brand } from "@aihot/contracts/site";
 import type { Db } from "./db.ts";
+import { engineL0Routes, type L0SnapshotRoute, type PublicCacheScope } from "@aihot/contracts/http-cache";
 import { notifyPublicCache } from "./lib/cache-notify.ts";
 import type { EditorialPolicy } from "./editorial/policy.ts";
 import type { QueueOptions } from "./jobs/queue.ts";
@@ -21,8 +22,17 @@ export interface Scheduled {
   cron: string;
   run: () => Promise<unknown>;
   missed?: "skip" | "once";
-  /** Read when the worker starts, after the modules are installed: false removes the schedule and its execution queue; run history remains. */
+  /** Read when the worker starts, after the modules are installed: false removes the schedule; run history remains. */
   when?: () => boolean;
+  /**
+   * High-frequency schedules can omit idle `job_runs` rows between periodic heartbeats (ms).
+   * Runs that throw, report work (`hasWork`), report an anomaly (`isAnomaly`), or recover always persist.
+   */
+  quietHeartbeatMs?: number;
+  /** True when a successful run produced real work that should be logged immediately to `job_runs`. */
+  hasWork?: (result: unknown) => boolean;
+  /** True when a successful run observed an anomaly (e.g. probe failures); persists each anomalous tick and its recovery. */
+  isAnomaly?: (result: unknown) => boolean;
 }
 
 /** A model step (editorial/models.ts); its default model comes from site/models.ts, else `default`. */
@@ -138,7 +148,7 @@ export interface EngineHooks {
   /** One or more stories changed outside an article publication (digest updated/cleared, or stories merged). */
   storyChanged: (change: { publicIds: string[]; reason: string }, tx: Db) => Promise<void>;
   /** A module's public data changed and its cached surfaces need invalidation. */
-  moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string }, tx: Db) => Promise<void>;
+  moduleChanged: (change: { module: string; target?: string; urls?: string[]; prefixes?: string[]; reason: string; secondPass?: boolean }, tx: Db) => Promise<void>;
   /** The English worker stored one or more newly translated texts in english_copy. */
   englishStored: (change: { stored: number }) => Promise<void>;
   /** The api answered a request. Never awaited and must not throw. */
@@ -232,6 +242,14 @@ export interface Previewer {
   actor: string;
 }
 
+/**
+ * Retention and storage class of each PostgreSQL table owned by the engine or a module:
+ * - `"bounded"`: pruned or payload-compacted automatically by daily retention (`operations/retention.ts` or module `retention`).
+ * - `"core"`: bounded core business truth, configuration, or primary entity ledger.
+ * - `"pending_removal"`: write-stopped legacy table awaiting blue/green drop in a follow-up migration.
+ */
+export type TableRetentionClass = "bounded" | "core" | "pending_removal";
+
 export interface ServerModule {
   /** Its folder under modules/. */
   name: string;
@@ -270,6 +288,10 @@ export interface ServerModule {
   alerts?: (now: number) => Promise<Finding[]>;
   /** Its share of the daily retention run (operations/retention.ts): what it deleted or aggregated. */
   retention?: (now: Date) => Promise<Record<string, unknown>>;
+  /** PostgreSQL tables owned by this module, classified for retention governance (tests/architecture.test.ts). */
+  tables?: Readonly<Record<string, TableRetentionClass>>;
+  /** Write-stopped legacy columns (`table.column`) awaiting blue/green drop after offloading to disk. */
+  pendingRemovalColumns?: readonly string[];
   on?: Partial<EngineHooks>;
   /**
    * The Chinese its English answers show, for the worker to translate (editorial/english.ts; publication/english.ts
@@ -335,6 +357,8 @@ export interface ServerModule {
   feedbackGuard?: (fb: FeedbackCheck) => FeedbackGuardVerdict | null;
   /** Publication suitability review before analysis, translation or event digests are stored (editorial/analyze.ts, editorial/translate.ts, events/digest.ts). */
   editorial?: EditorialPolicy;
+  /** Canonical queryless public routes eligible for L0 pre-compressed disk snapshots. */
+  l0Routes?: readonly L0SnapshotRoute[];
 }
 
 export function editorialPolicy(): EditorialPolicy {
@@ -372,11 +396,26 @@ export function installModules(modules: readonly ServerModule[]): void {
   assertUniqueKeys("source kind", modules.flatMap((m) => Object.keys(m.sourceKinds ?? {}).map((k) => [k, m.name] as const)));
   assertUniqueKeys("schedule", modules.flatMap((m) => (m.schedules ?? []).map((s) => [s.name, m.name] as const)));
   assertUniqueKeys("queue", modules.flatMap((m) => (m.queues ?? []).map((q) => [q.name, m.name] as const)));
+  assertUniqueKeys("table", modules.flatMap((m) => Object.keys(m.tables ?? {}).map((k) => [k, m.name] as const)));
   installed = modules;
 }
 
 export function serverModules(): readonly ServerModule[] {
   return installed;
+}
+
+/** Canonical L0 snapshot routes: engine defaults plus every installed module's declarations. */
+export function allL0Routes(hasEnglish: boolean): L0SnapshotRoute[] {
+  const out = [...engineL0Routes(hasEnglish)];
+  const seen = new Set(out.map((r) => r.path));
+  for (const m of installed) {
+    for (const r of m.l0Routes ?? []) {
+      if (seen.has(r.path)) continue;
+      seen.add(r.path);
+      out.push(r);
+    }
+  }
+  return out;
 }
 
 /** The first installed module's reminder for the person behind a JSON request. */
@@ -420,7 +459,7 @@ export async function stopModules(): Promise<void> {
 export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered" | "exitServed" | "serverError">>(hook: K, ...args: Parameters<EngineHooks[K]>): Promise<void> {
   if (hook === "articleChanged") {
     const [change, tx] = args as Parameters<EngineHooks["articleChanged"]>;
-    const scope = change.reduced ? "all" : change.kind === "content" ? `content-wide:${change.id}` : `article:${change.id}`;
+    const scope: PublicCacheScope = change.reduced ? "all" : change.kind === "content" ? `content-wide:${change.id}` : `article:${change.id}`;
     await notifyPublicCache(scope, tx);
   } else if (hook === "sourceRepublished") {
     await notifyPublicCache("all");

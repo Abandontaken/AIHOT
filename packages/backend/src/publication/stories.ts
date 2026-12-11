@@ -7,7 +7,8 @@ import { survivingStory } from "../events/identity.ts";
 import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import { cached, cachedByKey } from "../lib/cache.ts";
 import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
-import { behindSources, currentSignals, heatSeries, sourceClocks, type HotRanking } from "../events/hot.ts";
+import { behindSources, currentSignals, HEAT_WINDOW_HOURS, heatSeries, sourceClocks, type HotRanking } from "../events/hot.ts";
+export { HEAT_WINDOW_HOURS };
 import { relatedEvidence, RELATED_MIN_REPORTS } from "../events/related.ts";
 import { pickRepresentative, REPRESENTATIVE_COLUMNS, type RepresentativeIdentity } from "./representative.ts";
 import { compositeCondition, evidenceCondition, listedCondition, storyReportCondition } from "./scope.ts";
@@ -95,7 +96,7 @@ function reportView(r: ReportRow): StoryReportView {
 /** The story's public heading, its reports newest first, and its developments. */
 async function storyContent(storyId: number, now: Date, textClock?: Date) {
   const [[s], reports, facts, texts] = await Promise.all([
-    sql<{ public_id: string; title: string }[]>`SELECT public_id::text, title FROM stories WHERE id = ${storyId}`,
+    sql<{ public_id: string; title: string; latest_at: Date | null }[]>`SELECT public_id::text, title, latest_at FROM stories WHERE id = ${storyId}`,
     storyReports(storyId, now),
     sql<{ id: number; public_id: string; title: string }[]>`SELECT id, public_id, title FROM facts WHERE story_id = ${storyId}`,
     storyTexts([storyId], textClock),
@@ -141,7 +142,8 @@ async function storyContent(storyId: number, now: Date, textClock?: Date) {
     latest: latest.title,
     latestReport: { id: latest.id },
   };
-  return { head, reports, primaryReports, developments };
+  const signalLatestAt = s.latest_at && s.latest_at.getTime() > latestAt.getTime() ? s.latest_at : latestAt;
+  return { head, reports, primaryReports, developments, signalLatestAt: signalLatestAt.toISOString() };
 }
 
 async function relatedStories(storyId: number, now: Date) {
@@ -168,7 +170,7 @@ async function storyRank(storyId: number): Promise<number | null> {
 /** The public fields the share image draws, from the same reports and ranking as the story page. */
 export async function loadStoryShare(storyId: number, now?: Date) {
   const content = await storyContent(storyId, now ?? new Date(), now);
-  return content && { ...content.head, rank: await storyRank(storyId) };
+  return content && { ...content.head, signalLatestAt: content.signalLatestAt, rank: await storyRank(storyId) };
 }
 
 const clocks = cached(sourceClocks, { freshMs: 30_000, maxStaleMs: 30_000, listenHealthy: isCacheNotifyConnected, requireListen: true });
@@ -243,7 +245,7 @@ async function queryHotCovers({ entries }: HotRanking) {
   const reps = entries.map((e) => e.representativeItemId).filter((id): id is string => !!id);
   const rows = await sql<{ story_id: number; m: { url: string; width?: number; height?: number } }[]>`
     SELECT DISTINCT ON (p.story_id) p.story_id, img.m
-    FROM publications p JOIN articles a ON a.id = p.article_id
+    FROM facts f JOIN publications p ON p.fact_id = f.id JOIN articles a ON a.id = p.article_id
     CROSS JOIN LATERAL (
       SELECT m FROM jsonb_array_elements(coalesce(a.media, '[]'::jsonb)) m
       WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480
@@ -251,7 +253,7 @@ async function queryHotCovers({ entries }: HotRanking) {
         AND NOT (btrim(m->>'url') = ANY(p.stripped_images))
       LIMIT 1
     ) img
-    WHERE p.story_id = ANY(${ids}::bigint[]) AND ${listedCondition(at)} AND p.body_mode <> 'summary'
+    WHERE f.story_id = ANY(${ids}::bigint[]) AND p.story_id = f.story_id AND ${listedCondition(at)} AND p.body_mode <> 'summary'
     ORDER BY p.story_id, (p.article_id::text = ANY(${reps}::text[])) DESC, p.first_party DESC, p.selected DESC, coalesce(p.score, 0) DESC, p.article_id`;
   const covers = new Map(rows.map((c) => [Number(c.story_id), { url: c.m.url, width: typeof c.m.width === "number" ? c.m.width : null, height: typeof c.m.height === "number" ? c.m.height : null }]));
   return covers;
